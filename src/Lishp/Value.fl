@@ -1,6 +1,16 @@
 /// The values a Lishp program computes, and the environments closures keep.
 module Lishp.Value exposing (..)
 
+import BigInt
+import EqHash
+import Fail
+import HashMap
+import Ref
+
+/// An evaluation failure raised while running Lishp code.
+type error EvalError = EvalError String
+  deriving Eq, Show
+
 type Value =
   | VNil
   | VInt BigInt
@@ -20,8 +30,11 @@ type Value =
 /// environment it was built in.
 type alias Fn = { params : List String; rest : Option String; body : Value; env : Option Env }
 
+/// Bindings stored in a single environment frame.
+type alias Frame = HashMap.HashMap EqHash.Canonical String Value
+
 /// A frame of bindings and the chain it looks up through.
-type Env = Env { frame : Ref (List (String, Value)); parent : Option Env }
+type Env = Env { frame : Ref Frame; parent : Option Env }
 
 type Special =
   | SDef
@@ -43,96 +56,56 @@ type Special =
   | SLoad
   | SRaise
   | SExpandMacro
+  deriving Eq
 
 type Op = OAdd | OSub | OMul | ODiv | OMod | OConcat
+  deriving Eq
 
 type Pred = PEq | PLt | PGt
-
-pair_name : (String, a) -> String
-let pair_name pair =
-  match pair with
-  | (name, _) -> name
-
-pair_value : (String, a) -> a
-let pair_value pair =
-  match pair with
-  | (_, value) -> value
-
-assoc_get : String -> List (String, a) -> Option a
-let rec assoc_get name pairs =
-  match pairs with
-  | [] -> None
-  | [pair, ...rest] ->
-    if pair_name pair == name then Some (pair_value pair) else assoc_get name rest
-
-/// `name` bound to `value`: the first binding of the name replaced, or a new one.
-assoc_put : String -> a -> List (String, a) -> List (String, a)
-let rec assoc_put name value pairs =
-  match pairs with
-  | [] -> [(name, value)]
-  | [pair, ...rest] ->
-    if pair_name pair == name then [(name, value)] ++ rest else [pair] ++ assoc_put name value rest
-
-assoc_remove : String -> List (String, a) -> List (String, a)
-let assoc_remove name pairs = List.filter (fun pair -> pair_name pair != name) pairs
+  deriving Eq
 
 /// The value of a list: the empty list is `nil`.
 list_value : List Value -> Value
-let list_value items =
-  match items with
+let list_value = fun
   | [] -> VNil
-  | _ -> VList items
+  | items -> VList items
 
 env_new : Option Env ->{} Env
-let env_new parent = Env { frame = Ref.make []; parent = parent }
+let env_new parent = Env { frame = Ref.make HashMap.empty; parent = parent }
 
 env_define : Env -> String -> Value ->{} Unit
-let env_define env name value =
-  match env with
-  | Env e -> ignore (Ref.modify e.frame (fun pairs -> ((), assoc_put name value pairs)))
+let env_define (Env e) name value = Ref.update e.frame (HashMap.insert name value)
 
 env_get : Env -> String ->{} Option Value
-let rec env_get env name =
-  match env with
-  | Env e ->
-    match assoc_get name (Ref.get e.frame) with
-    | Some value -> Some value
-    | None ->
-      match e.parent with
-      | Some parent -> env_get parent name
-      | None -> None
+let rec env_get (Env e) name =
+  match HashMap.get name (Ref.get e.frame) with
+  | Some value -> Some value
+  | None ->
+    match e.parent with
+    | Some parent -> env_get parent name
+    | None -> None
 
 env_contains : Env -> String ->{} Bool
-let rec env_contains env name =
-  match env with
-  | Env e ->
-    if List.any (fun pair -> pair_name pair == name) (Ref.get e.frame) then
-      true
-    else
-      match e.parent with
-      | Some parent -> env_contains parent name
-      | None -> false
+let rec env_contains (Env e) name =
+  HashMap.has name (Ref.get e.frame)
+    || match e.parent with
+    | Some parent -> env_contains parent name
+    | None -> false
 
-env_set : Env -> String -> Value ->{} Result String Unit
-let rec env_set env name value =
-  match env with
-  | Env e ->
-    if List.any (fun pair -> pair_name pair == name) (Ref.get e.frame) then
-      let _ = Ref.modify e.frame (fun pairs -> ((), assoc_put name value pairs))
-      Ok ()
-    else
-      match e.parent with
-      | Some parent -> env_set parent name value
-      | None -> Err ("cannot set undefined variable: " ++ name)
+env_set : Env -> String -> Value ->{; EvalError} Unit
+let rec env_set (Env e) name value =
+  if HashMap.has name (Ref.get e.frame) then
+    Ref.update e.frame (HashMap.insert name value)
+  else
+    match e.parent with
+    | Some parent -> env_set parent name value
+    | None -> Fail.fail (EvalError "cannot set undefined variable: \{name}")
 
 env_remove : Env -> String ->{} Unit
-let env_remove env name =
-  match env with
-  | Env e -> ignore (Ref.modify e.frame (fun pairs -> ((), assoc_remove name pairs)))
+let env_remove (Env e) name = Ref.update e.frame (HashMap.remove name)
 
 special_name : Special -> String
-let special_name special =
-  match special with
+let special_name = fun
   | SDef -> "def"
   | SSet -> "set!"
   | SIf -> "if"
@@ -154,8 +127,7 @@ let special_name special =
   | SExpandMacro -> "expand-macro"
 
 op_name : Op -> String
-let op_name op =
-  match op with
+let op_name = fun
   | OAdd -> "_+_"
   | OSub -> "_-_"
   | OMul -> "_*_"
@@ -164,15 +136,13 @@ let op_name op =
   | OConcat -> "_++_"
 
 pred_name : Pred -> String
-let pred_name pred =
-  match pred with
+let pred_name = fun
   | PEq -> "_=_"
   | PLt -> "_<_"
   | PGt -> "_>_"
 
 type_name : Value -> String
-let type_name value =
-  match value with
+let type_name = fun
   | VInt _ -> "integer"
   | VFloat _ -> "double"
   | VString _ -> "string"
@@ -188,15 +158,12 @@ let type_name value =
   | VPred _ -> "symbol"
 
 truthy : Value -> Bool
-let truthy value =
-  match value with
-  | VBool false -> false
-  | VNil -> false
+let truthy = fun
+  | VBool false | VNil -> false
   | _ -> true
 
 escape_char : String -> String
-let escape_char c =
-  match c with
+let escape_char = fun
   | "\n" -> "\\n"
   | "\r" -> "\\r"
   | "\t" -> "\\t"
@@ -211,19 +178,20 @@ show_params : Fn -> String
 let show_params fn =
   match fn.rest with
   | Some rest ->
-    if List.is_empty fn.params then ". " ++ rest else String.join " " fn.params ++ " . " ++ rest
+    if List.is_empty fn.params then ". \{rest}" else "\{String.join " " fn.params} . \{rest}"
   | None -> String.join " " fn.params
 
 show_bool : Bool -> String
-let show_bool b = if b then "true" else "false"
+let show_bool = fun
+  | true -> "true"
+  | false -> "false"
 
 rec {
   show_fn : String -> Fn -> String
-  let show_fn name fn = "(" ++ name ++ " (" ++ show_params fn ++ ") " ++ show_value fn.body ++ ")"
+  let show_fn name fn = "(\{name} (\{show_params fn}) \{show_value fn.body})"
 
   show_value : Value -> String
-  let show_value value =
-    match value with
+  let show_value = fun
     | VNil -> "nil"
     | VInt n -> BigInt.to_string n
     | VFloat f -> show f
@@ -240,35 +208,33 @@ rec {
     | VPred pred -> pred_name pred
 
   show_items : List Value -> String
-  let show_items items = "(" ++ String.join " " (List.map show_value items) ++ ")"
+  let show_items items = "(\{String.join " " (List.map show_value items)})"
 }
 
 /// What `print` and `_++_` insert for a value: a string without its quotes.
 repr : Value -> String
-let repr value =
-  match value with
+let repr = fun
   | VString s -> s
-  | _ -> show_value value
+  | other -> show_value other
 
 rec {
   eq_value : Value -> Value -> Bool
-  let eq_value a b =
-    match (a, b) with
-    | (VNil, VNil) -> true
-    | (VInt x, VInt y) -> x == y
-    | (VFloat x, VFloat y) -> x == y
-    | (VBool x, VBool y) -> x == y
-    | (VString x, VString y) | (VSymbol x, VSymbol y) -> x == y
-    | (VList xs, VList ys) -> eq_list xs ys
-    | (VSpecial x, VSpecial y) -> x == y
-    | (VOp x, VOp y) -> x == y
-    | (VPred x, VPred y) -> x == y
-    | _ -> false
+  let eq_value = fun
+    | VNil, VNil -> true
+    | VInt x, VInt y -> x == y
+    | VFloat x, VFloat y -> x == y
+    | VBool x, VBool y -> x == y
+    | VString x, VString y -> x == y
+    | VSymbol x, VSymbol y -> x == y
+    | VList xs, VList ys -> eq_list xs ys
+    | VSpecial x, VSpecial y -> x == y
+    | VOp x, VOp y -> x == y
+    | VPred x, VPred y -> x == y
+    | _, _ -> false
 
   eq_list : List Value -> List Value -> Bool
-  let eq_list xs ys =
-    match (xs, ys) with
-    | ([], []) -> true
-    | ([x, ...xrest], [y, ...yrest]) -> eq_value x y && eq_list xrest yrest
-    | _ -> false
+  let eq_list = fun
+    | [], [] -> true
+    | [x, ...xrest], [y, ...yrest] -> eq_value x y && eq_list xrest yrest
+    | _, _ -> false
 }

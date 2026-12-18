@@ -1,23 +1,20 @@
 /// The parameter list of `lambda`, `dambda` and `macro`.
 module Lishp.Parameters exposing (lambda_params)
 
-import Lishp.Value exposing (Value(..), show_value)
+import Lishp.Value exposing (EvalError(..), Value(..), show_value)
 
-parse_params : List Value -> Result String (List String, Option String)
-let rec parse_params values =
-  match values with
+parse_params : List Value -> Result EvalError (List String, Option String)
+let rec parse_params = fun
   | [] -> Ok ([], None)
   | [VSymbol ".", VSymbol name] -> Ok ([], Some name)
-  | [VSymbol ".", ..._] -> Err "a `.` must be followed by one symbol"
+  | [VSymbol ".", ..._] -> Err (EvalError "a `.` must be followed by one symbol")
   | [VSymbol name, ...rest] ->
-    match parse_params rest with
-    | Err failure -> Err failure
-    | Ok (params, variadic) -> Ok ([name] ++ params, variadic)
-  | [value, ..._] -> Err ("a parameter must be a symbol, got: " ++ show_value value)
+    let (params, variadic) = (parse_params rest)?
+    Ok ([name] ++ params, variadic)
+  | [value, ..._] -> Err (EvalError "a parameter must be a symbol, got: \{show_value value}")
 
-lambda_params : Value -> Result String (List String, Option String)
-let lambda_params params_form =
-  match params_form with
-  | VNil -> parse_params []
+lambda_params : Value -> Result EvalError (List String, Option String)
+let lambda_params = fun
+  | VNil -> Ok ([], None)
   | VList values -> parse_params values
-  | other -> Err ("expected a list of arguments, got: " ++ show_value other)
+  | other -> Err (EvalError "expected a list of arguments, got: \{show_value other}")

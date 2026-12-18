@@ -1,11 +1,14 @@
-module Lishp.EvalTest exposing (tests)
+module Lishp.EvalTest
 
-import Lishp.Eval exposing (..)
-import Lishp.Value exposing (..)
+import File
+import Layer
+import Lishp.Eval exposing (EvalServices, eval_text)
+import Lishp.Value exposing (Env, EvalError(..), env_new, show_value)
 import Terminal exposing (Terminal)
+import Test exposing (expect, to)
 
 /// A terminal that answers the first line `read` asks for.
-fake_terminal : Layer none none {Terminal.Terminal}
+fake_terminal : Layer none none {Terminal}
 let fake_terminal =
   Layer.succeed Terminal {
     columns = fun () -> 80
@@ -14,112 +17,116 @@ let fake_terminal =
     display = fun _ -> ()
   }
 
-run : Env -> String ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} String
+run : Env -> String ->{...EvalServices} String
 let run env source =
-  match eval_text env source with
-  | Ok value -> show_value value
-  | Err message -> "error: " ++ message
+  try show_value (eval_text env source) with
+  | EvalError message -> "error: \{message}"
 
-tests : List Test.Test
-let tests = [
-  Test.effect_test
-    "operators and predicates on numbers and text"
-    (task {
-      let env = env_new None
-      provide fake_terminal {
-        provide File.node {
-          Test.all [
-            Test.equal "3" (run env "(_+_ 1 2)"),
-            Test.equal "-3" (run env "(_-_ 0 3)"),
-            Test.equal "6" (run env "(_*_ 2 3)"),
-            Test.equal "3" (run env "(_/_ 6 2)"),
-            Test.equal "3.5" (run env "(_/_ 7 2)"),
-            Test.equal "1" (run env "(_%_ 7 3)"),
-            Test.equal "\"a1\"" (run env "(_++_ \"a\" 1)"),
-            Test.equal "true" (run env "(_<_ 1 2)"),
-            Test.equal "true" (run env "(_=_ '(1 2) '(1 2))"),
-            Test.equal "error: division by zero" (run env "(_/_ 1 0)"),
-          ]
-          |> Test.expect
-        }
+suite "evaluator" {
+  test "operators and predicates on numbers and text" {
+    let env = env_new None
+    provide fake_terminal {
+      provide File.node {
+        expect (run env "(_+_ 1 2)") |> to.equal "3"
+        expect (run env "(_-_ 0 3)") |> to.equal "-3"
+        expect (run env "(_*_ 2 3)") |> to.equal "6"
+        expect (run env "(_/_ 6 2)") |> to.equal "3"
+        expect (run env "(_/_ 7 2)") |> to.equal "3.5"
+        expect (run env "(_%_ 7 3)") |> to.equal "1"
+        expect (run env "(_++_ \"a\" 1)") |> to.equal "\"a1\""
+        expect (run env "(_<_ 1 2)") |> to.equal "true"
+        expect (run env "(_=_ '(1 2) '(1 2))") |> to.equal "true"
+        expect (task { eval_text env "(_/_ 1 0)" }) |> to.fail_with (EvalError "division by zero")
       }
-    }),
-  Test.effect_test
-    "defines, closures, currying and variadic parameters"
-    (task {
-      let env = env_new None
-      provide fake_terminal {
-        provide File.node {
-          Test.all [
-            Test.equal "nil" (run env "(def add (lambda (a b) (_+_ a b)))"),
-            Test.equal "3" (run env "((add 1) 2)"),
-            Test.equal "42" (run env "((lambda () 42))"),
-            Test.equal "(2 3)" (run env "((lambda (a . rest) rest) 1 2 3)"),
-            Test.equal
-              "2"
-              (run env "(def n 0) (def inc (lambda () (set! n (_+_ n 1)))) (inc) (inc) n"),
-            Test.equal
-              "2"
-              (run
-                env
-                "(def make (lambda () (do (def k 0) (lambda () (do (set! k (_+_ k 1)) k))))) (def c (make)) (c) (c)"),
-          ]
-          |> Test.expect
-        }
+    }
+  }
+
+  test "defines, closures, currying and variadic parameters" {
+    let env = env_new None
+    provide fake_terminal {
+      provide File.node {
+        expect (run env "(def add (lambda (a b) (_+_ a b)))") |> to.equal "nil"
+        expect (run env "((add 1) 2)") |> to.equal "3"
+        expect (run env "((lambda () 42))") |> to.equal "42"
+        expect (run env "((lambda (a . rest) rest) 1 2 3)") |> to.equal "(2 3)"
+        expect (run env "(def n 0) (def inc (lambda () (set! n (_+_ n 1)))) (inc) (inc) n")
+          |> to.equal "2"
+        expect
+          (run
+            env
+            "(def make (lambda () (do (def k 0) (lambda () (do (set! k (_+_ k 1)) k))))) (def c (make)) (c) (c)")
+          |> to.equal "2"
       }
-    }),
-  Test.effect_test
-    "macros expand in the environment of the call"
-    (task {
-      let env = env_new None
-      provide fake_terminal {
-        provide File.node {
-          Test.all [
-            Test.equal "nil" (run env "(def unless (macro (c a b) (if c b a)))"),
-            Test.equal "1" (run env "(unless false 1 2)"),
-            Test.equal "1" (run env "(expand-macro (unless false 1 2))"),
-            Test.equal
-              "true"
-              (run
-                env
-                "(def my-and (macro (a b) (cons 'if (cons a (cons b (cons false nil)))))) (my-and 1 true)"),
-          ]
-          |> Test.expect
-        }
+    }
+  }
+
+  test "macros expand in the environment of the call" {
+    let env = env_new None
+    provide fake_terminal {
+      provide File.node {
+        expect (run env "(def unless (macro (c a b) (if c b a)))") |> to.equal "nil"
+        expect (run env "(unless false 1 2)") |> to.equal "1"
+        expect (run env "(expand-macro (unless false 1 2))") |> to.equal "1"
+        expect
+          (run
+            env
+            "(def my-and (macro (a b) (cons 'if (cons a (cons b (cons false nil)))))) (my-and 1 true)")
+          |> to.equal "true"
       }
-    }),
-  Test.effect_test
-    "quote, eval, typeof, cons, car, cdr, symbol and read"
-    (task {
-      let env = env_new None
-      provide fake_terminal {
-        provide File.node {
-          Test.all [
-            Test.equal "(1 2)" (run env "(quote (1 2))"),
-            Test.equal "3" (run env "(eval '(_+_ 1 2))"),
-            Test.equal "\"integer\"" (run env "(typeof 1)"),
-            Test.equal "\"lambda\"" (run env "(typeof (lambda () 1))"),
-            Test.equal "(1)" (run env "(cons 1 nil)"),
-            Test.equal "1" (run env "(car (cons 1 nil))"),
-            Test.equal "nil" (run env "(cdr (cons 1 nil))"),
-            Test.equal "abc" (run env "(symbol \"abc\")"),
-            Test.equal "42" (run env "(read)"),
-            Test.equal "error: cannot get car of nil" (run env "(car nil)"),
-            Test.equal "error: \"boom\"" (run env "(raise \"boom\")"),
-          ]
-          |> Test.expect
-        }
+    }
+  }
+
+  test "a failing macro restores shadowed bindings" {
+    let env = env_new None
+    provide fake_terminal {
+      provide File.node {
+        expect (run env "(def x 10) (def boom (macro (x) (raise x)))") |> to.equal "nil"
+        expect (task { eval_text env "(boom 99)" }) |> to.fail_with (EvalError "99")
+        expect (run env "x") |> to.equal "10"
       }
-    }),
-  Test.effect_test
-    "a dambda sees the environment of its call"
-    (task {
-      let env = env_new None
-      provide fake_terminal {
-        provide File.node {
-          Test.equal "5" (run env "(def y 10) (def f (dambda () y)) (def g (lambda (y) (f))) (g 5)")
-          |> Test.expect
-        }
+    }
+  }
+
+  test "quote, eval, typeof, cons, car, cdr, symbol and read" {
+    let env = env_new None
+    provide fake_terminal {
+      provide File.node {
+        expect (run env "(quote (1 2))") |> to.equal "(1 2)"
+        expect (run env "(eval '(_+_ 1 2))") |> to.equal "3"
+        expect (run env "(typeof 1)") |> to.equal "\"integer\""
+        expect (run env "(typeof (lambda () 1))") |> to.equal "\"lambda\""
+        expect (run env "(cons 1 nil)") |> to.equal "(1)"
+        expect (run env "(car (cons 1 nil))") |> to.equal "1"
+        expect (run env "(cdr (cons 1 nil))") |> to.equal "nil"
+        expect (run env "(symbol \"abc\")") |> to.equal "abc"
+        expect (run env "(read)") |> to.equal "42"
+        expect (task { eval_text env "(car nil)" }) |> to.fail_with (EvalError "cannot get car of nil")
+        expect (task { eval_text env "(raise \"boom\")" }) |> to.fail_with (EvalError "\"boom\"")
       }
-    }),
-]
+    }
+  }
+
+  test "a dambda sees the environment of its call" {
+    let env = env_new None
+    provide fake_terminal {
+      provide File.node {
+        expect (run env "(def y 10) (def f (dambda () y)) (def g (lambda (y) (f))) (g 5)")
+          |> to.equal "5"
+      }
+    }
+  }
+
+  test "std.lsp macros, lists and pattern matching" {
+    let env = env_new None
+    provide fake_terminal {
+      provide File.node {
+        expect (run env "(load \"std.lsp\") (range 1 5)") |> to.equal "(1 2 3 4)"
+        expect (run env "(map (fn (x) (* x 2)) (filter (fn (x) (> x 1)) '(1 2 3)))")
+          |> to.equal "(4 6)"
+        expect (run env "(match (a b . rest) '(1 2 3 4)) (list a b rest)")
+          |> to.equal "(1 2 (3 4))"
+        expect (run env "(def total 10) (+= total 5) (-= total 3) total") |> to.equal "12"
+      }
+    }
+  }
+}

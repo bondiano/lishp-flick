@@ -1,558 +1,334 @@
 /// Evaluates Lishp values: the environment, the special forms and macro
 /// expansion.
-module Lishp.Eval exposing (..)
+module Lishp.Eval exposing (
+  EvalServices,
+  EvalEffects,
+  read_file_option,
+  eval_expr,
+  eval_source,
+  eval_text,
+)
 
+import Fail
 import File
-import Lishp.Operators exposing (..)
+import Host
+import Lishp.Operators exposing (apply_pred, binary_op)
 import Lishp.Parameters exposing (lambda_params)
 import Lishp.Parser exposing (parse_all, parse_one, show_error)
 import Lishp.Value exposing (..)
+import Platform
 import Terminal
 
-type alias EvalRequest = { env : Env; value : Value }
-type alias HeadRequest = { env : Env; head : Value; args : List Value }
-type alias ArgsRequest = { caller : Env; args : List Value }
-type alias ApplyRequest = {
-  caller : Env
-  env : Env
-  params : List String
-  rest : Option String
-  body : Value
-  args : List Value
-}
-type alias FormsRequest = { env : Env; forms : List Value }
-type alias SpecialRequest = { env : Env; form : Special; args : List Value }
-type alias MacroRequest = {
-  env : Env
-  params : List String
-  rest : Option String
-  body : Value
-  args : List Value
-}
-type alias ExpandRequest = { env : Env; value : Value }
+/// Services required by Lishp evaluation.
+type alias EvalServices = {Async, Terminal.Terminal, File.FileSystem, Host.Console}
+
+/// Services and typed error row of the Lishp evaluator.
+type alias EvalEffects = {...EvalServices; EvalError}
+
+fail : String ->{; EvalError} a
+let fail message = Fail.fail (EvalError message)
 
 read_file_option : String ->{Async, File.FileSystem} Option String
 let read_file_option path =
-  try Some (File.read_text path) with
+  Some (File.read_text path) catch
   | File.ReadError _ -> None
 
-save_bindings : Env -> List String ->{} List (String, Option Value)
-let rec save_bindings env names =
-  match names with
-  | [] -> []
-  | [name, ...rest] -> [(name, env_get env name)] ++ save_bindings env rest
+macro_lookup : Env -> Value ->{} Option Fn
+let macro_lookup env = fun
+  | VSymbol name ->
+    match env_get env name with
+    | Some (VMacro macro) -> Some macro
+    | _ -> None
+  | _ -> None
 
-bind_params : Env -> List String -> List Value ->{} Unit
-let rec bind_params env params args =
-  match (params, args) with
-  | ([param, ...prest], [arg, ...arest]) ->
-    env_define env param arg
-    bind_params env prest arest
+bind_closure : String -> Value ->{} Unit
+let bind_closure name = fun
+  | VLambda fn ->
+    match fn.env with
+    | Some closure_env -> env_define closure_env name (VLambda fn)
+    | None -> ()
   | _ -> ()
 
+save_bindings : Env -> List String ->{} List (String, Option Value)
+let save_bindings env names =
+  let mut saved = []
+  for name <- names do saved = [(name, env_get env name)] ++ saved
+  saved
+
+bind_params : Env -> List String -> List Value ->{} Unit
+let rec bind_params env = fun
+  | [param, ...prest], [arg, ...arest] ->
+    env_define env param arg
+    bind_params env prest arest
+  | _, _ -> ()
+
 env_restore : Env -> List (String, Option Value) ->{} Unit
-let rec env_restore env saved =
-  match saved with
-  | [] -> ()
-  | [(name, old), ...rest] ->
+let env_restore env saved =
+  for (name, old) <- saved do
     match old with
     | Some value -> env_define env name value
     | None -> env_remove env name
-    env_restore env rest
 
 rec {
-  eval_expr :
-    EvalRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let eval_expr req =
-    match req.value with
-    | VSymbol name ->
-      match env_get req.env name with
-      | Some value -> Ok value
-      | None -> Err ("undefined variable: " ++ name)
-    | VList [] -> Err "cannot evaluate empty list"
-    | VList [head, ...tail] ->
-      match head with
-      | VSymbol name ->
-        match env_get req.env name with
-        | Some (VMacro macro) ->
-          match
-            expand_call {
-              env = req.env
-              params = macro.params
-              rest = macro.rest
-              body = macro.body
-              args = tail
-            }
-          with
-          | Err failure -> Err failure
-          | Ok expanded -> eval_expr { env = req.env; value = expanded }
-        | _ -> eval_head { env = req.env; head = head; args = tail }
-      | _ -> eval_head { env = req.env; head = head; args = tail }
-    | _ -> Ok req.value
-
-  eval_head :
-    HeadRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let eval_head req =
-    match eval_expr { env = req.env; value = req.head } with
-    | Err failure -> Err failure
-    | Ok head_value -> call_head { env = req.env; head = head_value; args = req.args }
-
-  call_head :
-    HeadRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let call_head req =
-    match req.head with
-    | VOp op ->
-      match eval_two (op_name op) req.env req.args with
-      | Err failure -> Err failure
-      | Ok (av, bv) -> binary_op op av bv
-    | VPred pred ->
-      match eval_two (pred_name pred) req.env req.args with
-      | Err failure -> Err failure
-      | Ok (av, bv) -> apply_pred pred av bv
-    | VSpecial form -> special { env = req.env; form = form; args = req.args }
-    | VLambda fn ->
-      match fn.env with
-      | Some closure_env ->
-        let call_env = env_new (Some closure_env)
-        apply_fn {
-          caller = req.env
-          env = call_env
-          params = fn.params
-          rest = fn.rest
-          body = fn.body
-          args = req.args
-        }
-      | None -> Err "a lambda has no environment"
-    | VDambda fn ->
-      let call_env = env_new (Some req.env)
-      apply_fn {
-        caller = req.env
-        env = call_env
-        params = fn.params
-        rest = fn.rest
-        body = fn.body
-        args = req.args
-      }
-    | other -> Err ("cannot call " ++ show_value other ++ " as a function")
-
-  eval_two :
-    String ->
-    Env ->
-    List Value ->{Async, Terminal.Terminal, File.FileSystem, Host.Console}
-    Result String (Value, Value)
-  let eval_two name env args =
-    match split_two args with
-    | None -> Err ("wrong number of arguments for " ++ name)
-    | Some (a, b) ->
-      match eval_expr { env = env; value = a } with
-      | Err failure -> Err failure
-      | Ok av -> eval_second env b av
-
-  eval_second :
-    Env ->
-    Value ->
-    Value ->{Async, Terminal.Terminal, File.FileSystem, Host.Console}
-    Result String (Value, Value)
-  let eval_second env b av =
-    match eval_expr { env = env; value = b } with
-    | Err failure -> Err failure
-    | Ok bv -> Ok (av, bv)
-
-  eval_args :
-    ArgsRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console}
-    Result String (List Value)
-  let eval_args req =
-    match req.args with
-    | [] -> Ok []
-    | [arg, ...rest] ->
-      match eval_expr { env = req.caller; value = arg } with
-      | Err failure -> Err failure
-      | Ok value -> eval_rest req value rest
-
-  eval_rest :
-    ArgsRequest ->
-    Value ->
-    List Value ->{Async, Terminal.Terminal, File.FileSystem, Host.Console}
-    Result String (List Value)
-  let eval_rest req value rest =
-    match eval_args { req with args = rest } with
-    | Err failure -> Err failure
-    | Ok values -> Ok ([value] ++ values)
-
-  apply_fn :
-    ApplyRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let apply_fn req =
-    match req.args with
-    | [] ->
-      match req.params with
-      | [] ->
-        match req.rest with
-        | Some rest ->
-          env_define req.env rest VNil
-          eval_expr { env = req.env; value = req.body }
-        | None -> eval_expr { env = req.env; value = req.body }
-      | _ ->
-        Ok (VLambda { params = req.params; rest = req.rest; body = req.body; env = Some req.env })
-    | [arg, ...more] ->
-      match req.params with
-      | [param, ...params] ->
-        match eval_expr { env = req.caller; value = arg } with
-        | Err failure -> Err failure
-        | Ok value ->
-          env_define req.env param value
-          apply_fn { req with params = params; args = more }
-      | [] ->
-        match req.rest with
-        | Some rest ->
-          match eval_args { caller = req.caller; args = req.args } with
-          | Err failure -> Err failure
-          | Ok values ->
-            env_define req.env rest (list_value values)
-            eval_expr { env = req.env; value = req.body }
-        | None -> Err ("too many arguments: " ++ show (List.length req.args) ++ " extra")
-
-  do_forms :
-    FormsRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let do_forms req =
-    match req.forms with
-    | [] -> Ok VNil
-    | [form, ...rest] ->
-      match eval_expr { env = req.env; value = form } with
-      | Err failure -> Err failure
-      | Ok value ->
-        match rest with
-        | [] -> Ok value
-        | _ -> do_forms { req with forms = rest }
-
-  special :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special req =
-    match req.form with
-    | SDef -> special_def req
-    | SSet -> special_set req
-    | SIf -> special_if req
-    | SQuote -> special_quote req
-    | SEval -> special_eval req
-    | SCar -> special_car req
-    | SCdr -> special_cdr req
-    | SCons -> special_cons req
-    | SDo -> special_do req
-    | STypeOf -> special_typeof req
-    | SRead -> special_read req
-    | SPrint -> special_print req
-    | SSymbol -> special_symbol req
-    | SLambda -> special_lambda req
-    | SDambda -> special_dambda req
-    | SMacro -> special_macro req
-    | SLoad -> special_load req
-    | SRaise -> special_raise req
-    | SExpandMacro -> special_expand_macro req
-
-  special_def :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_def req =
-    match req.args with
-    | [name_value, value_form] ->
-      match name_value with
-      | VSymbol name ->
-        match eval_expr { env = req.env; value = value_form } with
-        | Err failure -> Err failure
-        | Ok value ->
-          env_define req.env name value
-          bind_closure name value
-          Ok VNil
-      | _ -> Err "def expects a symbol"
-    | _ -> Err "def expects a name and a value"
-
-  bind_closure :
-    String -> Value ->{} Unit
-  let bind_closure name value =
+  eval_expr : Env -> Value ->{...EvalEffects} Value
+  let eval_expr env value =
     match value with
+    | VSymbol name ->
+      let Some found = env_get env name else fail "undefined variable: \{name}"
+      found
+    | VList [] -> fail "cannot evaluate empty list"
+    | VList [head, ...tail] ->
+      match macro_lookup env head with
+      | Some macro -> eval_expr env (expand_call env macro tail)
+      | None -> eval_head env head tail
+    | _ -> value
+
+  eval_head : Env -> Value -> List Value ->{...EvalEffects} Value
+  let eval_head env head args = call_head env (eval_expr env head) args
+
+  call_head : Env -> Value -> List Value ->{...EvalEffects} Value
+  let call_head env head args =
+    match head with
+    | VOp op ->
+      let (av, bv) = eval_two (op_name op) env args
+      (binary_op op av bv)?
+    | VPred pred ->
+      let (av, bv) = eval_two (pred_name pred) env args
+      (apply_pred pred av bv)?
+    | VSpecial form -> special env form args
     | VLambda fn ->
-      match fn.env with
-      | Some closure_env -> env_define closure_env name value
+      let Some closure_env = fn.env else fail "a lambda has no environment"
+      apply_fn env (env_new (Some closure_env)) fn args
+    | VDambda fn -> apply_fn env (env_new (Some env)) fn args
+    | other -> fail "cannot call \{show_value other} as a function"
+
+  eval_two : String -> Env -> List Value ->{...EvalEffects} (Value, Value)
+  let eval_two name env args =
+    let [a, b] = args else fail "wrong number of arguments for \{name}"
+    let av = eval_expr env a
+    let bv = eval_expr env b
+    (av, bv)
+
+  eval_args : Env -> List Value ->{...EvalEffects} List Value
+  let eval_args env args =
+    let mut values = []
+    for arg <- args do values = [eval_expr env arg] ++ values
+    List.reverse values
+
+  apply_fn : Env -> Env -> Fn -> List Value ->{...EvalEffects} Value
+  let apply_fn caller env fn args =
+    match (args, fn.params) with
+    | ([], []) ->
+      match fn.rest with
+      | Some rest -> env_define env rest VNil
       | None -> ()
-    | _ -> ()
+      eval_expr env fn.body
+    | ([], _) -> VLambda { ...fn; env = Some env }
+    | ([arg, ...more], [param, ...params]) ->
+      env_define env param (eval_expr caller arg)
+      apply_fn caller env { ...fn; params = params } more
+    | (_, []) ->
+      let Some rest = fn.rest else fail "too many arguments: \{show (List.length args)} extra"
+      env_define env rest (list_value (eval_args caller args))
+      eval_expr env fn.body
 
-  special_set :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_set req =
-    match req.args with
-    | [name_value, value_form] ->
-      match name_value with
-      | VSymbol name ->
-        if env_contains req.env name then
-          match eval_expr { env = req.env; value = value_form } with
-          | Err failure -> Err failure
-          | Ok value -> store_binding req.env name value
-        else
-          Err ("undefined variable: " ++ name)
-      | _ -> Err "set! expects a symbol"
-    | _ -> Err "set! expects a name and a value"
+  do_forms : Env -> List Value ->{...EvalEffects} Value
+  let do_forms env = fun
+    | [] -> VNil
+    | [form] -> eval_expr env form
+    | [form, ...rest] ->
+      ignore (eval_expr env form)
+      do_forms env rest
 
-  store_binding :
-    Env -> String -> Value ->{} Result String Value
-  let store_binding env name value =
-    match env_set env name value with
-    | Err failure -> Err failure
-    | Ok _ -> Ok VNil
+  special : Env -> Special -> List Value ->{...EvalEffects} Value
+  let special env form args =
+    match form with
+    | SDef -> special_def env args
+    | SSet -> special_set env args
+    | SIf -> special_if env args
+    | SQuote -> special_quote args
+    | SEval -> special_eval env args
+    | SCar -> special_car env args
+    | SCdr -> special_cdr env args
+    | SCons -> special_cons env args
+    | SDo -> do_forms env args
+    | STypeOf -> special_typeof env args
+    | SRead -> special_read args
+    | SPrint -> special_print env args
+    | SSymbol -> special_symbol env args
+    | SLambda -> special_lambda env args
+    | SDambda -> special_dambda args
+    | SMacro -> special_macro args
+    | SLoad -> special_load env args
+    | SRaise -> special_raise env args
+    | SExpandMacro -> special_expand_macro env args
 
-  special_if :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_if req =
-    match req.args with
+  special_def : Env -> List Value ->{...EvalEffects} Value
+  let special_def env args =
+    let [name_value, value_form] = args else fail "def expects a name and a value"
+    let VSymbol name = name_value else fail "def expects a symbol"
+    let value = eval_expr env value_form
+    env_define env name value
+    bind_closure name value
+    VNil
+
+  special_set : Env -> List Value ->{...EvalEffects} Value
+  let special_set env args =
+    let [name_value, value_form] = args else fail "set! expects a name and a value"
+    let VSymbol name = name_value else fail "set! expects a symbol"
+    if not (env_contains env name) then fail "undefined variable: \{name}"
+    let value = eval_expr env value_form
+    env_set env name value
+    VNil
+
+  special_if : Env -> List Value ->{...EvalEffects} Value
+  let special_if env = fun
     | [condition, then_form] ->
-      match eval_expr { env = req.env; value = condition } with
-      | Err failure -> Err failure
-      | Ok value ->
-        if truthy value then eval_expr { env = req.env; value = then_form } else Ok VNil
+      if truthy (eval_expr env condition) then eval_expr env then_form else VNil
     | [condition, then_form, else_form] ->
-      match eval_expr { env = req.env; value = condition } with
-      | Err failure -> Err failure
-      | Ok value ->
-        if truthy value then
-          eval_expr { env = req.env; value = then_form }
-        else
-          eval_expr { env = req.env; value = else_form }
-    | _ -> Err "if expects a condition, a then and an else"
+      if truthy (eval_expr env condition) then eval_expr env then_form else eval_expr env else_form
+    | _ -> fail "if expects a condition, a then and an else"
 
-  special_quote :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_quote req =
-    match req.args with
-    | [value] -> Ok value
-    | _ -> Err "quote expects one expression"
+  special_quote : List Value ->{; EvalError} Value
+  let special_quote = fun
+    | [value] -> value
+    | _ -> fail "quote expects one expression"
 
-  special_eval :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_eval req =
-    match req.args with
-    | [form] ->
-      match eval_expr { env = req.env; value = form } with
-      | Err failure -> Err failure
-      | Ok value -> eval_expr { env = req.env; value = value }
-    | _ -> Err "eval expects one expression"
+  special_eval : Env -> List Value ->{...EvalEffects} Value
+  let special_eval env args =
+    let [form] = args else fail "eval expects one expression"
+    eval_expr env (eval_expr env form)
 
-  special_car :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_car req =
-    match req.args with
-    | [form] ->
-      match eval_expr { env = req.env; value = form } with
-      | Err failure -> Err failure
-      | Ok VNil -> Err "cannot get car of nil"
-      | Ok (VList [head, ..._]) -> Ok head
-      | Ok other -> Ok other
-    | _ -> Err "car expects one argument"
+  special_car : Env -> List Value ->{...EvalEffects} Value
+  let special_car env args =
+    let [form] = args else fail "car expects one argument"
+    match eval_expr env form with
+    | VNil -> fail "cannot get car of nil"
+    | VList [head, ..._] -> head
+    | other -> other
 
-  special_cdr :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_cdr req =
-    match req.args with
-    | [form] ->
-      match eval_expr { env = req.env; value = form } with
-      | Err failure -> Err failure
-      | Ok VNil -> Err "cannot get cdr of nil"
-      | Ok (VList [_, ...rest]) -> Ok (list_value rest)
-      | Ok _ -> Ok VNil
-    | _ -> Err "cdr expects one argument"
+  special_cdr : Env -> List Value ->{...EvalEffects} Value
+  let special_cdr env args =
+    let [form] = args else fail "cdr expects one argument"
+    match eval_expr env form with
+    | VNil -> fail "cannot get cdr of nil"
+    | VList [_, ...rest] -> list_value rest
+    | _ -> VNil
 
-  special_cons :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_cons req =
-    match req.args with
-    | [head_form, tail_form] ->
-      match eval_expr { env = req.env; value = head_form } with
-      | Err failure -> Err failure
-      | Ok head ->
-        match eval_expr { env = req.env; value = tail_form } with
-        | Err failure -> Err failure
-        | Ok VNil -> Ok (VList [head])
-        | Ok (VList items) -> Ok (VList ([head] ++ items))
-        | Ok other -> Err ("expected list, got: " ++ show_value other)
-    | _ -> Err "cons expects two arguments"
+  special_cons : Env -> List Value ->{...EvalEffects} Value
+  let special_cons env args =
+    let [head_form, tail_form] = args else fail "cons expects two arguments"
+    let head = eval_expr env head_form
+    match eval_expr env tail_form with
+    | VNil -> VList [head]
+    | VList items -> VList ([head] ++ items)
+    | other -> fail "expected list, got: \{show_value other}"
 
-  special_do :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_do req = do_forms { env = req.env; forms = req.args }
+  special_typeof : Env -> List Value ->{...EvalEffects} Value
+  let special_typeof env args =
+    let [form] = args else fail "typeof expects one argument"
+    VString (type_name (eval_expr env form))
 
-  special_typeof :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_typeof req =
-    match req.args with
-    | [form] ->
-      match eval_expr { env = req.env; value = form } with
-      | Err failure -> Err failure
-      | Ok value -> Ok (VString (type_name value))
-    | _ -> Err "typeof expects one argument"
-
-  special_read :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_read _req =
+  special_read : List Value ->{...EvalEffects} Value
+  let special_read _args =
     let line =
-      try Terminal.read_line () with
+      Terminal.read_line () catch
       | Terminal.QuitError -> ""
     match parse_one line with
-    | Err failure -> Err (show_error failure)
-    | Ok None -> Ok VNil
-    | Ok (Some value) -> Ok value
+    | Err failure -> fail (show_error failure)
+    | Ok None -> VNil
+    | Ok (Some value) -> value
 
-  special_print :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_print req =
-    match req.args with
-    | [form] ->
-      match eval_expr { env = req.env; value = form } with
-      | Err failure -> Err failure
-      | Ok value ->
-        Platform.stdout_line (show_value value)
-        Ok value
-    | _ -> Err "print expects one argument"
+  special_print : Env -> List Value ->{...EvalEffects} Value
+  let special_print env args =
+    let [form] = args else fail "print expects one argument"
+    let value = eval_expr env form
+    Platform.stdout_line (show_value value)
+    value
 
-  special_symbol :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_symbol req =
-    match req.args with
-    | [form] ->
-      match eval_expr { env = req.env; value = form } with
-      | Err failure -> Err failure
-      | Ok (VString text) -> Ok (VSymbol text)
-      | Ok _ -> Err "symbol expects a string"
-    | _ -> Err "symbol expects one argument"
+  special_symbol : Env -> List Value ->{...EvalEffects} Value
+  let special_symbol env args =
+    let [form] = args else fail "symbol expects one argument"
+    let VString text = eval_expr env form else fail "symbol expects a string"
+    VSymbol text
 
-  special_lambda :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_lambda req =
-    match req.args with
-    | [params_form, body] ->
-      match lambda_params params_form with
-      | Err failure -> Err failure
-      | Ok (params, rest) ->
-        Ok (VLambda { params = params; rest = rest; body = body; env = Some req.env })
-    | _ -> Err "lambda expects arguments and a body"
+  special_lambda : Env -> List Value ->{...EvalEffects} Value
+  let special_lambda env args =
+    let [params_form, body] = args else fail "lambda expects arguments and a body"
+    let (params, rest) = (lambda_params params_form)?
+    VLambda { params = params; rest = rest; body = body; env = Some env }
 
-  special_dambda :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_dambda req =
-    match req.args with
-    | [params_form, body] ->
-      match lambda_params params_form with
-      | Err failure -> Err failure
-      | Ok (params, rest) ->
-        Ok (VDambda { params = params; rest = rest; body = body; env = None })
-    | _ -> Err "dambda expects arguments and a body"
+  special_dambda : List Value ->{; EvalError} Value
+  let special_dambda args =
+    let [params_form, body] = args else fail "dambda expects arguments and a body"
+    let (params, rest) = (lambda_params params_form)?
+    VDambda { params = params; rest = rest; body = body; env = None }
 
-  special_macro :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_macro req =
-    match req.args with
-    | [params_form, body] ->
-      match lambda_params params_form with
-      | Err failure -> Err failure
-      | Ok (params, rest) -> Ok (VMacro { params = params; rest = rest; body = body; env = None })
-    | _ -> Err "macro expects arguments and a body"
+  special_macro : List Value ->{; EvalError} Value
+  let special_macro args =
+    let [params_form, body] = args else fail "macro expects arguments and a body"
+    let (params, rest) = (lambda_params params_form)?
+    VMacro { params = params; rest = rest; body = body; env = None }
 
-  special_load :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_load req =
-    match req.args with
-    | [form] ->
-      match eval_expr { env = req.env; value = form } with
-      | Err failure -> Err failure
-      | Ok (VString path) -> load_forms req.env path
-      | Ok other -> Err ("load expects a string path, got: " ++ show_value other)
-    | _ -> Err "load expects one path"
+  special_load : Env -> List Value ->{...EvalEffects} Value
+  let special_load env args =
+    let [form] = args else fail "load expects one path"
+    let value = eval_expr env form
+    let VString path = value else fail "load expects a string path, got: \{show_value value}"
+    load_forms env path
 
-  load_forms :
-    Env -> String ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
+  load_forms : Env -> String ->{...EvalEffects} Value
   let load_forms env path =
-    match read_file_option path with
-    | None -> Err ("failed to read file: " ++ path)
-    | Some text ->
-      match parse_all text with
-      | Err failure -> Err (show_error failure)
-      | Ok forms -> do_forms { env = env; forms = forms }
+    let Some text = read_file_option path else fail "failed to read file: \{path}"
+    eval_source env text
 
-  special_raise :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_raise req =
-    match req.args with
-    | [form] ->
-      match eval_expr { env = req.env; value = form } with
-      | Err failure -> Err failure
-      | Ok value -> Err (show_value value)
-    | _ -> Err "raise expects one argument"
+  special_raise : Env -> List Value ->{...EvalEffects} Value
+  let special_raise env args =
+    let [form] = args else fail "raise expects one argument"
+    fail (show_value (eval_expr env form))
 
-  special_expand_macro :
-    SpecialRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let special_expand_macro req =
-    match req.args with
-    | [value] -> expand_loop { env = req.env; value = value }
-    | _ -> Err "expand-macro expects one expression"
+  special_expand_macro : Env -> List Value ->{...EvalEffects} Value
+  let special_expand_macro env args =
+    let [value] = args else fail "expand-macro expects one expression"
+    expand_loop env value
 
+  expand_call : Env -> Fn -> List Value ->{...EvalEffects} Value
+  let expand_call env fn args =
+    let fixed = List.length fn.params
+    let given = List.length args
+    if given < fixed || (Option.is_none fn.rest && given != fixed) then
+      fail "wrong number of arguments for macro: expected \{show fixed}, got \{show given}"
+    let names =
+      match fn.rest with
+      | Some rest -> fn.params ++ [rest]
+      | None -> fn.params
+    scope {
+      let saved = save_bindings env names
+      defer { env_restore env saved }
+      bind_params env fn.params args
+      match fn.rest with
+      | Some rest -> env_define env rest (list_value (List.drop fixed args))
+      | None -> ()
+      eval_expr env fn.body
+    }
 
-  expand_call :
-    MacroRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let expand_call req =
-    let fixed = List.length req.params
-    let given = List.length req.args
-    if given < fixed
-      || (
-        match req.rest with
-        | Some _ -> false
-        | None -> given != fixed
-      ) then
-      Err ("wrong number of arguments for macro: expected " ++ show fixed ++ ", got " ++ show given)
-    else
-      let names =
-        match req.rest with
-        | Some rest -> req.params ++ [rest]
-        | None -> req.params
-      let saved = save_bindings req.env names
-      let _ = bind_params req.env req.params req.args
-      let _ =
-        match req.rest with
-        | Some rest -> env_define req.env rest (list_value (List.drop fixed req.args))
-        | None -> ()
-      match eval_expr { env = req.env; value = req.body } with
-      | Err failure ->
-        env_restore req.env saved
-        Err failure
-      | Ok expanded ->
-        env_restore req.env saved
-        Ok expanded
+  expand_loop : Env -> Value ->{...EvalEffects} Value
+  let expand_loop env value =
+    match value with
+    | VList [head, ...args] ->
+      match macro_lookup env head with
+      | Some macro -> expand_loop env (expand_call env macro args)
+      | None -> value
+    | _ -> value
 
-  expand_loop :
-    ExpandRequest ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-  let expand_loop req =
-    match req.value with
-    | VList [VSymbol name, ...args] ->
-      match env_get req.env name with
-      | Some (VMacro macro) ->
-        match
-          expand_call {
-            env = req.env
-            params = macro.params
-            rest = macro.rest
-            body = macro.body
-            args = args
-          }
-        with
-        | Err failure -> Err failure
-        | Ok expanded -> expand_loop { env = req.env; value = expanded }
-      | _ -> Ok req.value
-    | _ -> Ok req.value
+  /// Evaluates every expression of `source` in `env`, giving the last value.
+  eval_source : Env -> String ->{...EvalEffects} Value
+  let eval_source env source =
+    match parse_all source with
+    | Err failure -> fail (show_error failure)
+    | Ok forms -> do_forms env forms
 }
 
-/// Evaluates every expression of `source` in `env`, giving the last value.
-eval_source :
-  Env -> String ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-let eval_source env source =
-  match parse_all source with
-  | Err failure -> Err (show_error failure)
-  | Ok forms -> do_forms { env = env; forms = forms }
-
 /// Evaluates `source` and gives the last value, `VNil` when it is empty.
-eval_text :
-  Env -> String ->{Async, Terminal.Terminal, File.FileSystem, Host.Console} Result String Value
-let eval_text env source = eval_source env source
+eval_text : Env -> String ->{...EvalEffects} Value
+let eval_text = eval_source

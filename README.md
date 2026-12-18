@@ -1,26 +1,38 @@
 # lishp-flick
 
 The [lishp](https://github.com/bondiano/lishp) Lisp interpreter rewritten in
-[Flick](https://github.com/bondiano/flick-lang), compiled to a standalone Go
-executable. `std.lsp` and every example of the original work unchanged.
+[Flick](https://github.com/bondiano/flick-lang), targeting both the Go backend
+(a standalone native binary) and the built-in Flick VM. `std.lsp` and every
+example of the original work unchanged.
 
 The interpreter reads Lishp source at run time: it is the same dynamically
 typed language, not a translation of the examples into Flick. The command
-line itself is a Flick `cli` block, and `flick build --emit go` turns the
-whole program into one binary.
+line itself is a Flick `cli` block, and `flick build --target go` or
+`flick build --target vm` builds the whole program.
 
 ## Build and run
 
+### Go target
+
 ```sh
-# from a flick-lang checkout, with the compiler on PATH
-flick build --project . --emit go
+flick build --project . --target go
 ./dist/flick-main run examples/test_factorial.lsp     # reads a number on stdin
 ./dist/flick-main run --eval '(print (range 1 5))'    # (1 2 3 4)
 ./dist/flick-main repl
 ```
 
+### Flick VM target
+
+```sh
+flick build --project . --target vm
+flick run --target vm dist/main.fvm -- run examples/test_factorial.lsp
+flick run --project . --target vm -- run --eval '(print (range 1 5))'
+flick build --project . --target vm --exe             # standalone Quickbin executable
+```
+
 `flick run --project . -- run examples/test_simple.lsp` builds and runs in
-one step, and `flick test --emit go` runs the tests on the Go backend.
+one step on the default target (`go`), and `flick test --target go` /
+`flick test --target vm` run the test suite on either target.
 
 ## Where `std.lsp` comes from
 
@@ -30,13 +42,18 @@ means the program runs without it, as in the original.
 
 ## The language
 
-`src/Lishp/Value.fl` is the value model (numbers, strings, symbols, lists,
-lexical `lambda`, dynamic `dambda`, `macro`, the special forms and the
-binary operators), `src/Lishp/Parser.fl` reads source text into values, and
-`src/Lishp/Eval.fl` evaluates them: environments are frames of bindings
-behind `Ref`s, closures keep the frame they were built in, and macros expand
-in the environment of their call. `src/App/Main.fl` is the `run`/`repl`
-command line.
+- `src/Lishp/Value.fl`: the value model (numbers, strings, symbols, lists,
+  lexical `lambda`, dynamic `dambda`, `macro`, special forms, operators,
+  predicates), `EvalError`, and `HashMap`-backed lexical environments behind
+  `Ref`s.
+- `src/Lishp/Parser.fl`: reads source text into values.
+- `src/Lishp/Operators.fl` & `src/Lishp/Parameters.fl`: binary operators,
+  predicates, and parameter lists.
+- `src/Lishp/Eval.fl`: direct-style evaluator using typed `EvalError`,
+  service-row aliases (`EvalServices`, `EvalEffects`), and scoped `defer`
+  cleanup during macro expansion.
+- `src/App/`: the `run`/`repl` command line (`Commands.fl`, `Handlers.fl`,
+  `Main.fl`) and the cross-target stdin layer (`Stdin.fl`).
 
 ### Differences from the original
 
@@ -47,13 +64,15 @@ command line.
   They agree on everyday values and can differ in exponent form (`1e+21`).
 - Error messages are worded differently, and `run` reports an undefined
   variable as an error where the original exits quietly.
-- `read` at end of input fails with an error instead of an I/O error.
+- `read` at end of input returns `nil` instead of failing with an I/O error.
 
 ## Tests
 
 ```sh
-flick test --emit go    # 15 tests: the parser and the evaluator
-./verify.sh             # the examples of the original, with expected output
+flick test --project . --target go      # 20 tests on the Go backend
+flick test --project . --target vm      # 20 tests on the Flick VM
+./verify.sh                             # examples on the Go binary, byte for byte
+./verify.sh --vm                        # examples on the VM image, byte for byte
 ```
 
 ## Credit
