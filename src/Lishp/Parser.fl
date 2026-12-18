@@ -1,84 +1,136 @@
 /// Reads Lishp source into its values: numbers, strings, symbols and lists.
+/// Uses a single-pass index cursor directly over the source string (O(N) time,
+/// O(1) stack on top-level forms and flat lists).
 module Lishp.Parser exposing (..)
 
 import BigInt
-import Lishp.Value exposing (Op(..), Pred(..), Special(..), Value(..), list_value)
+import Lishp.Value exposing (Op(..), Pred(..), Special(..), Value(..), reverse_cons)
 
 type ParseError = Incomplete | Invalid String
   deriving Eq, Show
-
-type Token = TLParen | TRParen | TQuote | TString String | TWord String
 
 show_error : ParseError -> String
 let show_error = fun
   | Incomplete -> "incomplete expression"
   | Invalid message -> "parse error: \{message}"
 
-is_space : String -> Bool
-let is_space c = String.is_empty (String.trim c)
+code_at : String -> Int -> Int
+let code_at src pos = Option.with_default (-1) (String.char_code_at pos src)
 
-is_digit : String -> Bool
-let is_digit c = c >= "0" && c <= "9"
+is_digit_code : Int -> Bool
+let is_digit_code c = c >= 48 && c <= 57
+
+is_ascii_ws : Int -> Bool
+let is_ascii_ws c = c == 32 || (c >= 9 && c <= 13) || c == 44
+
+skip_comment : String -> Int -> Int -> Int
+let skip_comment src len start =
+  let mut p = start
+  loop {
+    if p >= len then break
+    let c = code_at src p
+    p = p + 1
+    if c == 10 then break
+  }
+  p
+
+skip_trivia : String -> Int -> Int -> Int
+let skip_trivia src len start =
+  let mut p = start
+  loop {
+    if p >= len then break
+    let c = code_at src p
+    if c == 32 || (c >= 9 && c <= 13) || c == 44 then
+      p = p + 1
+    else if c == 59 then
+      p = skip_comment src len (p + 1)
+    else if c > 127 && String.is_empty (String.trim (String.slice p (p + 1) src)) then
+      p = p + 1
+    else
+      break
+  }
+  p
+
+unescape_code : Int -> String
+let unescape_code = fun
+  | 110 -> "\n"
+  | 114 -> "\r"
+  | 116 -> "\t"
+  | 92 -> "\\"
+  | 34 -> "\""
+  | _ -> ""
+
+read_string : String -> Int -> Int -> Result ParseError (String, Int)
+let read_string src len start =
+  let mut p = start
+  let mut seg = start
+  let mut acc = ""
+  let mut res = Err Incomplete
+  loop {
+    if p >= len then break
+    let c = code_at src p
+    if c == 34 then
+      let tail = if p > seg then String.slice seg p src else ""
+      res = Ok (if String.is_empty acc then tail else acc ++ tail, p + 1)
+      break
+    if c == 92 then
+      if p + 1 >= len then break
+      if p > seg then acc = acc ++ String.slice seg p src
+      let next_c = code_at src (p + 1)
+      let mapped = unescape_code next_c
+      acc = acc ++ if String.is_empty mapped then String.slice (p + 1) (p + 2) src else mapped
+      p = p + 2
+      seg = p
+    else
+      p = p + 1
+  }
+  res
+
+scan_word_end : String -> Int -> Int -> Int
+let scan_word_end src len start =
+  let mut p = start
+  loop {
+    if p >= len then break
+    let c = code_at src p
+    if c == 40 || c == 41 || c == 39 || c == 34 || c == 59 || is_ascii_ws c then break
+    if c > 127 && String.is_empty (String.trim (String.slice p (p + 1) src)) then break
+    p = p + 1
+  }
+  p
 
 integer_literal : String -> Bool
 let integer_literal atom =
-  match String.chars atom with
-  | [] -> false
-  | ["-", ...rest] -> not (List.is_empty rest) && List.all is_digit rest
-  | chars -> List.all is_digit chars
+  let len = String.length atom
+  if len == 0 then
+    false
+  else
+    let first = code_at atom 0
+    let start = if first == 45 then 1 else 0
+    if start >= len then
+      false
+    else
+      let mut i = start
+      let mut ok = true
+      loop {
+        if i >= len then break
+        if not (is_digit_code (code_at atom i)) then
+          ok = false
+          break
+        i = i + 1
+      }
+      ok
 
 numeric_start : String -> Bool
 let numeric_start atom =
-  match String.chars atom with
-  | [] -> false
-  | ["-", d, ..._] -> is_digit d || d == "."
-  | [c, ..._] -> is_digit c || c == "."
-
-unescape : String -> String
-let unescape = fun
-  | "n" -> "\n"
-  | "r" -> "\r"
-  | "t" -> "\t"
-  | "\\" -> "\\"
-  | "\"" -> "\""
-  | other -> other
-
-flush_word : String -> List Token -> List Token
-let flush_word word tokens = if String.is_empty word then tokens else [TWord word] ++ tokens
-
-skip_line : List String -> List String
-let rec skip_line = fun
-  | [] -> []
-  | ["\n", ...rest] -> rest
-  | [_, ...rest] -> skip_line rest
-
-read_string : List String -> String -> Result ParseError (String, List String)
-let rec read_string chars text =
-  match chars with
-  | [] -> Err Incomplete
-  | ["\"", ...rest] -> Ok (text, rest)
-  | ["\\", c, ...more] -> read_string more (text ++ unescape c)
-  | ["\\"] -> Err Incomplete
-  | [c, ...rest] -> read_string rest (text ++ c)
-
-tokenize_chars : List String -> List Token -> String -> Result ParseError (List Token)
-let rec tokenize_chars chars tokens word =
-  match chars with
-  | [] -> Ok (List.reverse (flush_word word tokens))
-  | [c, ...rest] ->
-    match c with
-    | "(" -> tokenize_chars rest ([TLParen] ++ flush_word word tokens) ""
-    | ")" -> tokenize_chars rest ([TRParen] ++ flush_word word tokens) ""
-    | "'" -> tokenize_chars rest ([TQuote] ++ flush_word word tokens) ""
-    | ";" -> tokenize_chars (skip_line rest) (flush_word word tokens) ""
-    | "\"" ->
-      let (text, after) = (read_string rest "")?
-      tokenize_chars after ([TString text] ++ flush_word word tokens) ""
-    | _ when c == "," || is_space c -> tokenize_chars rest (flush_word word tokens) ""
-    | _ -> tokenize_chars rest tokens (word ++ c)
-
-tokenize : String -> Result ParseError (List Token)
-let tokenize source = tokenize_chars (String.chars source) [] ""
+  let len = String.length atom
+  if len == 0 then
+    false
+  else
+    let c0 = code_at atom 0
+    if c0 == 45 then
+      len >= 2 && (is_digit_code (code_at atom 1) || code_at atom 1 == 46)
+    else
+      is_digit_code c0 || c0 == 46
 
 keyword : String -> Option Value
 let keyword = fun
@@ -116,65 +168,129 @@ let keyword = fun
   | "_>_" -> Some (VPred PGt)
   | _ -> None
 
+parse_integer : String -> Result ParseError Value
+let parse_integer word =
+  match Int.parse word with
+  | Some n -> Ok (VInt n)
+  | None ->
+    let Some big = BigInt.parse word else Err (Invalid "invalid integer: \{word}")
+    Ok (VBigInt big)
+
+classify_num : String -> Result ParseError Value
+let classify_num word =
+  if integer_literal word then
+    parse_integer word
+  else if numeric_start word && word != "." then
+    let Some f = Float.parse word else Err (Invalid "invalid number: \{word}")
+    Ok (VFloat f)
+  else if is_digit_code (code_at word 0) then
+    Err (Invalid "invalid number: \{word}")
+  else
+    Ok (VSymbol word)
+
 // A word that is not a keyword, a number or a symbol is a parse error.
 classify : String -> Result ParseError Value
 let classify word =
-  match keyword word with
-  | Some value -> Ok value
-  | None ->
-    if integer_literal word then
-      let Some n = BigInt.parse word else Err (Invalid "invalid integer: \{word}")
-      Ok (VInt n)
-    else if numeric_start word && word != "." then
-      let Some f = Float.parse word else Err (Invalid "invalid number: \{word}")
-      Ok (VFloat f)
+  if String.length word == 0 then
+    Err (Invalid "empty symbol")
+  else
+    let c0 = code_at word 0
+    if is_digit_code c0 || c0 == 45 || c0 == 46 then
+      classify_num word
     else
-      match String.chars word with
-      | [] -> Err (Invalid "empty symbol")
-      | [c, ..._] ->
-        if is_digit c then Err (Invalid "invalid number: \{word}") else Ok (VSymbol word)
+      match keyword word with
+      | Some value -> Ok value
+      | None -> Ok (VSymbol word)
 
 rec {
-  parse_items : List Token -> List Value -> Result ParseError (List Value, List Token)
-  let parse_items tokens acc =
-    match tokens with
-    | [] -> Err Incomplete
-    | [TRParen, ...rest] -> Ok (List.reverse acc, rest)
-    | _ ->
-      let (value, rest) = (parse_expr tokens)?
-      parse_items rest ([value] ++ acc)
+  parse_list : String -> Int -> Int -> Result ParseError (Value, Int)
+  let parse_list src len start =
+    let mut p = skip_trivia src len start
+    let mut acc = VNil
+    let mut res = Err Incomplete
+    loop {
+      if p >= len then break
+      if code_at src p == 41 then
+        res = Ok (reverse_cons acc, p + 1)
+        break
+      match parse_expr_at src len p with
+      | Err err ->
+        res = Err err
+        break
+      | Ok (val, next_p) ->
+        acc = VCons val acc
+        p = skip_trivia src len next_p
+    }
+    res
 
-  parse_expr : List Token -> Result ParseError (Value, List Token)
-  let parse_expr = fun
-    | [] -> Err Incomplete
-    | [TRParen, ..._] -> Err (Invalid "unexpected )")
-    | [TLParen, ...rest] ->
-      let (items, remaining) = (parse_items rest [])?
-      Ok (list_value items, remaining)
-    | [TQuote, ...rest] ->
-      let (value, remaining) = (parse_expr rest)?
-      Ok (VList [VSpecial SQuote, value], remaining)
-    | [TString text, ...rest] -> Ok (VString text, rest)
-    | [TWord word, ...rest] -> Ok ((classify word)?, rest)
+  parse_expr_at : String -> Int -> Int -> Result ParseError (Value, Int)
+  let parse_expr_at src len pos =
+    let p = skip_trivia src len pos
+    if p >= len then
+      Err Incomplete
+    else
+      let c = code_at src p
+      if c == 41 then
+        Err (Invalid "unexpected )")
+      else if c == 40 then
+        parse_list src len (p + 1)
+      else if c == 39 then
+        let (val, next_p) = (parse_expr_at src len (p + 1))?
+        Ok (VCons (VSpecial SQuote) (VCons val VNil), next_p)
+      else if c == 34 then
+        let (text, next_p) = (read_string src len (p + 1))?
+        Ok (VString text, next_p)
+      else
+        let end_p = scan_word_end src len p
+        let val = (classify (String.slice p end_p src))?
+        Ok (val, end_p)
 }
 
-parse_many : List Token -> List Value -> Result ParseError (List Value)
-let rec parse_many tokens acc =
-  match tokens with
-  | [] -> Ok (List.reverse acc)
-  | _ ->
-    let (value, rest) = (parse_expr tokens)?
-    parse_many rest ([value] ++ acc)
+cons_to_list : Value -> List Value
+let cons_to_list items =
+  Seq.to_list
+    (Seq.unfold
+      (fun
+        | VCons h t -> Some (h, t)
+        | _ -> None
+      )
+      items)
+
+/// Every expression of the source as a cons chain, in order.
+parse_all_cons : String -> Result ParseError Value
+let parse_all_cons source =
+  let len = String.length source
+  let mut p = skip_trivia source len 0
+  let mut acc = VNil
+  let mut res = Ok VNil
+  loop {
+    if p >= len then
+      res = Ok (reverse_cons acc)
+      break
+    match parse_expr_at source len p with
+    | Err err ->
+      res = Err err
+      break
+    | Ok (val, next_p) ->
+      acc = VCons val acc
+      p = skip_trivia source len next_p
+  }
+  res
 
 /// Every expression of the source, in order.
 parse_all : String -> Result ParseError (List Value)
-let parse_all source = parse_many (tokenize source)? []
+let parse_all source =
+  match parse_all_cons source with
+  | Err err -> Err err
+  | Ok forms -> Ok (cons_to_list forms)
 
 /// The first expression of the source, if there is one.
 parse_one : String -> Result ParseError (Option Value)
 let parse_one source =
-  match (tokenize source)? with
-  | [] -> Ok None
-  | tokens ->
-    let (value, _) = (parse_expr tokens)?
+  let len = String.length source
+  let p = skip_trivia source len 0
+  if p >= len then
+    Ok None
+  else
+    let (value, _) = (parse_expr_at source len p)?
     Ok (Some value)

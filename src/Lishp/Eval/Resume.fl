@@ -1,0 +1,145 @@
+/// Continuation resumption after an I/O suspension (`print`, `read`, `load`).
+module Lishp.Eval.Resume exposing (resume_pure)
+
+import Lishp.Eval.Bind exposing (apply_evaluated)
+import Lishp.Eval.Call exposing (eval_expr_list)
+import Lishp.Eval.Core exposing (eval_arg, eval_arg_call, eval_do_pure, eval_x, xstep_to_res)
+import Lishp.Eval.Raw exposing (apply_unary_val, eval_call_resolved_raw)
+import Lishp.Eval.Types exposing (..)
+import Lishp.Value exposing (..)
+import Lishp.Value.Env exposing (env_set_pure)
+
+resume_bin : (Store, EnvRef, BinKind, Value) -> PureRes
+let resume_bin (store, env, bkind, val) =
+  match bkind with
+  | BKOpR op b ->
+    match eval_arg store env b with
+    | POk bv env2 st2 -> finish_op st2 env2 op (val, bv)
+    | PErr m st2 -> PErr m st2
+    | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KBin (BKOpApply op val) env KDone))
+  | BKOpApply op av -> finish_op store env op (av, val)
+  | BKPredR pred b ->
+    match eval_arg store env b with
+    | POk bv env2 st2 -> finish_pred st2 env2 pred (val, bv)
+    | PErr m st2 -> PErr m st2
+    | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KBin (BKPredApply pred val) env KDone))
+  | BKPredApply pred av -> finish_pred store env pred (av, val)
+  | BKConsR tform ->
+    match eval_arg store env tform with
+    | POk tv env2 st2 -> finish_cons st2 env2 val tv
+    | PErr m st2 -> PErr m st2
+    | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KBin (BKConsApply val) env KDone))
+  | BKConsApply hv -> finish_cons store env hv val
+
+resume_call_vals : (Store, EnvRef, CallResume, Value) -> PureRes
+let resume_call_vals (store, env, cr, val) =
+  match cr with
+  | CRCallVals st ->
+    let prefix = st.done ++ [val]
+    match st.rem with
+    | [] -> xstep_to_res env (apply_evaluated store env st.fn_val prefix)
+    | _ ->
+      let mut s = store
+      let mut cur_env = env
+      let mut rem = st.rem
+      let mut acc = List.reverse prefix
+      let mut out = POk VNil env store
+      loop {
+        match rem with
+        | [] ->
+          out = xstep_to_res cur_env (apply_evaluated s cur_env st.fn_val (List.reverse acc))
+          break
+        | [a, ...more] ->
+          match eval_arg s cur_env a with
+          | POk v e1 s1 ->
+            acc = [v] ++ acc
+            cur_env = e1
+            s = s1
+            rem = more
+          | PErr m s1 ->
+            out = PErr m s1
+            break
+          | PSuspend io s1 k ->
+            let cr2 = CRCallVals { fn_val = st.fn_val; done = List.reverse acc; rem = more }
+            out = PSuspend io s1 (append_cont k (KCall cr2 cur_env KDone))
+            break
+      }
+      out
+  | _ -> PErr "internal call resume" store
+
+resume_call : (Store, EnvRef, CallResume, Value) -> PureRes
+let resume_call (store, env, cr, val) =
+  match cr with
+  | CRHead args -> xstep_to_res env (eval_call_resolved_raw (eval_arg_call, store, env, val, args))
+  | CRHeadX args -> xstep_to_res env (eval_expr_list (eval_arg_call, store, env, val, args))
+  | CRCallVals _ -> resume_call_vals (store, env, cr, val)
+
+resume_env_frame : (Store, Cont, Value, Option EnvRef) -> (PureRes, Cont)
+let resume_env_frame (store, cont, val, env_opt) =
+  match cont with
+  | KRestoreEnv env next -> (POk val env store, next)
+  | KMacroBody env undo next ->
+    let (env_rest, st_rest) = restore_macro_ok undo (default_env env env_opt) store
+    (POk val env_rest st_rest, next)
+  | KLet env ps body next ->
+    let e = default_env env env_opt
+    let st2 =
+      match ps with
+      | PCons name _ -> bind_closure_cell store e name val
+      | PNil -> store
+    (eval_x st2 (F1 ps val e) body, next)
+  | KDef env name next ->
+    let (env2, st2) = finish_def store (default_env env env_opt) name val
+    (POk VNil env2 st2, next)
+  | KSet env name next ->
+    match env_set_pure store (default_env env env_opt) name val with
+    | Some (env2, st2) -> (POk VNil env2 st2, next)
+    | None -> (PErr "cannot set undefined variable: \{name}" store, next)
+  | KSetDo env name body next ->
+    match env_set_pure store (default_env env env_opt) name val with
+    | Some (env2, st2) -> (eval_x st2 env2 body, next)
+    | None -> (PErr "cannot set undefined variable: \{name}" store, next)
+  | _ -> (POk val ERoot store, KDone)
+
+resume_step : (Store, Cont, Value, Option EnvRef) -> (PureRes, Cont)
+let resume_step (store, cont, val, env_opt) =
+  match cont with
+  | KIf env t e next ->
+    let use_env = default_env env env_opt
+    (eval_x store use_env (if truthy val then t else e), next)
+  | KDo env rest next -> (eval_do_pure store (default_env env env_opt) rest, next)
+  | KUnary ukind env next ->
+    let use_env = default_env env env_opt
+    (xstep_to_res use_env (apply_unary_val (eval_arg_call, ukind, store, use_env, val)), next)
+  | KBin bkind env next -> (resume_bin (store, default_env env env_opt, bkind, val), next)
+  | KCall cr env next -> (resume_call (store, default_env env env_opt, cr, val), next)
+  | _ -> resume_env_frame (store, cont, val, env_opt)
+
+resume_pure : Store -> Cont -> Value -> PureRes
+let resume_pure init_store init_cont init_val =
+  let mut st = init_store
+  let mut cur_cont = init_cont
+  let mut val = init_val
+  let mut env_opt = None
+  let mut out = POk init_val ERoot init_store
+  loop {
+    match cur_cont with
+    | KDone ->
+      out = POk val (default_env ERoot env_opt) st
+      break
+    | _ ->
+      let (step_res, next) = resume_step (st, cur_cont, val, env_opt)
+      match step_res with
+      | POk v env2 st2 ->
+        val = v
+        env_opt = Some env2
+        st = st2
+        cur_cont = next
+      | PErr m st2 ->
+        out = PErr m (unwind_cont next st2)
+        break
+      | PSuspend io st2 k ->
+        out = PSuspend io st2 (append_cont k next)
+        break
+  }
+  out

@@ -1,0 +1,416 @@
+/// Macro expansion, guarded macro expansion caching, and evaluation of
+/// uncompiled (`XRaw`) AST values and special forms.
+module Lishp.Eval.Raw exposing (..)
+
+import Lishp.Compile exposing (compile_fn, compile_macro_expansion)
+import Lishp.Eval.Bind exposing (..)
+import Lishp.Eval.Call exposing (..)
+import Lishp.Eval.Types exposing (..)
+import Lishp.Value exposing (..)
+import Lishp.Value.Env exposing (..)
+
+eval_binop_raw : (EvalFn, Store, EnvRef, Op, Expr, Expr) -> PureRes
+let eval_binop_raw (ev, store, env, op, a, b) =
+  match ev (store, env, a) with
+  | POk av env1 st1 ->
+    match ev (st1, env1, b) with
+    | POk bv env2 st2 -> finish_op st2 env2 op (av, bv)
+    | PErr m st2 -> PErr m st2
+    | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KBin (BKOpApply op av) env1 KDone))
+  | PErr m st1 -> PErr m st1
+  | PSuspend io st1 k -> PSuspend io st1 (append_cont k (KBin (BKOpR op b) env KDone))
+
+eval_pred_raw : (EvalFn, Store, EnvRef, Pred, Expr, Expr) -> PureRes
+let eval_pred_raw (ev, store, env, pred, a, b) =
+  match ev (store, env, a) with
+  | POk av env1 st1 ->
+    match ev (st1, env1, b) with
+    | POk bv env2 st2 -> finish_pred st2 env2 pred (av, bv)
+    | PErr m st2 -> PErr m st2
+    | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KBin (BKPredApply pred av) env1 KDone))
+  | PErr m st1 -> PErr m st1
+  | PSuspend io st1 k -> PSuspend io st1 (append_cont k (KBin (BKPredR pred b) env KDone))
+
+eval_cons_raw : (EvalFn, Store, EnvRef, Expr, Expr) -> PureRes
+let eval_cons_raw (ev, store, env, a, b) =
+  match ev (store, env, a) with
+  | POk hv env1 st1 ->
+    match ev (st1, env1, b) with
+    | POk tv env2 st2 -> finish_cons st2 env2 hv tv
+    | PErr m st2 -> PErr m st2
+    | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KBin (BKConsApply hv) env1 KDone))
+  | PErr m st1 -> PErr m st1
+  | PSuspend io st1 k -> PSuspend io st1 (append_cont k (KBin (BKConsR b) env KDone))
+
+expand_macro_once : (EvalFn, Store, EnvRef, Fn, Value) -> PureRes
+let expand_macro_once (ev, store, env, fn, args) =
+  match check_macro_arity fn args store with
+  | Some err -> err
+  | None ->
+    if not fn.mutable then
+      let menv = macro_bind_pure env fn args
+      match ev (store, menv, fn.code) with
+      | POk expanded _ st2 -> POk expanded env st2
+      | PErr msg st2 -> PErr msg st2
+      | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KRestoreEnv env KDone))
+    else
+      let (menv, undo, st1) = prepare_macro store env fn args
+      match ev (st1, menv, fn.code) with
+      | POk expanded env_after st2 ->
+        let (env_rest, st_rest) = restore_macro_ok undo env_after st2
+        POk expanded env_rest st_rest
+      | PErr msg st2 -> PErr msg (restore_macro_err undo st2)
+      | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KMacroBody env undo KDone))
+
+expand_to_xstep : (EvalFn, Store, EnvRef, Fn, Value) -> XStep
+let expand_to_xstep (ev, store, env, macro, raw_args) =
+  match expand_macro_once (ev, store, env, macro, raw_args) with
+  | POk expanded env1 st1 -> XTail env1 (XRaw expanded) st1 false
+  | PSuspend io st1 k -> XRes (PSuspend io st1 (append_cont k (KUnary UEval env KDone)))
+  | PErr m st1 -> XRes (PErr m st1)
+
+eval_global_macro : (EvalFn, Store, EnvRef, Fn, CallSite) -> XStep
+let eval_global_macro (ev, store, env, macro, site) =
+  match cache_get site.id store.macro_cache with
+  | Some entry when entry.root_gen == store.root_gen && entry.cell_gen == store.cell_gen ->
+    XTail env entry.code store false
+  | _ ->
+    let can_cache = not macro.mutable && macro_free_safe store.root site.cenv macro.free
+    match expand_macro_once (ev, store, env, macro, site.raw_args) with
+    | POk expanded env1 st1 ->
+      if can_cache && st1.root_gen == store.root_gen && st1.cell_gen == store.cell_gen then
+        let (compiled, next_sid) = compile_macro_expansion st1.root site.cenv st1.next_site expanded
+        let entry = { root_gen = st1.root_gen; cell_gen = st1.cell_gen; code = compiled }
+        let st2 = {
+          ...st1
+          macro_cache = cache_insert site.id entry st1.macro_cache
+          next_site = next_sid
+        }
+        XTail env1 compiled st2 false
+      else
+        XTail env1 (XRaw expanded) st1 false
+    | PSuspend io st1 k -> XRes (PSuspend io st1 (append_cont k (KUnary UEval env KDone)))
+    | PErr m st1 -> XRes (PErr m st1)
+
+expand_loop : (EvalFn, Store, EnvRef, Value) -> XStep
+let expand_loop (ev, store, env, value) =
+  let mut cur = value
+  let mut cur_env = env
+  let mut st = store
+  let mut out = XRes (POk value env store)
+  loop {
+    match cur with
+    | VCons (VSymbol name) args ->
+      match env_lookup_pure st cur_env name with
+      | Some (VMacro macro) ->
+        match expand_macro_once (ev, st, cur_env, macro, args) with
+        | POk next env1 st1 ->
+          cur = next
+          cur_env = env1
+          st = st1
+        | PErr m st1 ->
+          out = XRes (PErr m st1)
+          break
+        | PSuspend io st1 k ->
+          out = XRes (PSuspend io st1 (append_cont k (KUnary UExpandLoop cur_env KDone)))
+          break
+      | _ ->
+        out = XRes (POk cur cur_env st)
+        break
+    | _ ->
+      out = XRes (POk cur cur_env st)
+      break
+  }
+  out
+
+eval_var0_raw : (EvalFn, Store, EnvRef, Fn, Value) -> XStep
+let eval_var0_raw (ev, store, env, fn, raw_args) =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  let mut st = store
+  let mut cur = raw_args
+  let mut acc = VNil
+  let mut out = XRes (POk VNil env store)
+  loop {
+    match cur with
+    | VNil ->
+      out = XTail (F1 fn.slots (reverse_cons acc) cap) fn.code st true
+      break
+    | VCons a more ->
+      match ev (st, env, XRaw a) with
+      | POk v _ st1 ->
+        acc = VCons v acc
+        st = st1
+        cur = more
+      | PErr m st1 ->
+        out = XRes (PErr m st1)
+        break
+      | PSuspend io st1 k ->
+        let cr =
+          CRCallVals {
+            fn_val = VLambda fn
+            done = cons_to_val_list (reverse_cons acc)
+            rem = raw_args_to_exprs more
+          }
+        out = XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+        break
+    | _ ->
+      out = XRes (PErr "invalid argument list" st)
+      break
+  }
+  out
+
+eval_raw_args_list : (EvalFn, Store, EnvRef, Value, Value) -> XStep
+let eval_raw_args_list (ev, store, env, fn_val, raw_args) =
+  let mut st = store
+  let mut cur = raw_args
+  let mut acc = VNil
+  let mut out = XRes (POk VNil env store)
+  loop {
+    match cur with
+    | VNil ->
+      out = apply_evaluated st env fn_val (rev_cons_to_list acc)
+      break
+    | VCons a more ->
+      match ev (st, env, XRaw a) with
+      | POk v _ st1 ->
+        acc = VCons v acc
+        st = st1
+        cur = more
+      | PErr m st1 ->
+        out = XRes (PErr m st1)
+        break
+      | PSuspend io st1 k ->
+        let cr =
+          CRCallVals { fn_val = fn_val; done = rev_cons_to_list acc; rem = raw_args_to_exprs more }
+        out = XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+        break
+    | _ ->
+      out = XRes (PErr "invalid argument list" st)
+      break
+  }
+  out
+
+eval_raw_lambda_fast : (EvalFn, Store, EnvRef, Fn, Value) -> XStep
+let eval_raw_lambda_fast (ev, store, env, fn, args) =
+  if not fn.mutable then
+    match (fn.arity, fn.rest, args) with
+    | (1, RNone, VCons a1 VNil) -> eval_g1_fixed_with (ev, store, env, fn, XRaw a1)
+    | (0, RSome _, _) -> eval_var0_raw (ev, store, env, fn, args)
+    | (2, RNone, VCons a1 (VCons a2 VNil)) ->
+      eval_g2_fixed_with (ev, store, env, fn, XRaw a1, XRaw a2)
+    | (1, RSome _, VCons a1 (VCons a2 VNil)) -> eval_g2_var1 (ev, store, env, fn, XRaw a1, XRaw a2)
+    | (3, RNone, VCons a1 (VCons a2 (VCons a3 VNil))) ->
+      eval_g3_fixed_with (ev, store, env, fn, XRaw a1, XRaw a2, XRaw a3)
+    | _ -> eval_raw_args_list (ev, store, env, VLambda fn, args)
+  else
+    eval_raw_args_list (ev, store, env, VLambda fn, args)
+
+special_def_raw : (EvalFn, Store, EnvRef, Value) -> PureRes
+let special_def_raw (ev, store, env, args) =
+  match args with
+  | VCons (VSymbol name) (VCons val_form VNil) ->
+    match ev (store, env, XRaw val_form) with
+    | POk val env1 st1 ->
+      let (env2, st2) = finish_def st1 env1 name val
+      POk VNil env2 st2
+    | PErr m st1 -> PErr m st1
+    | PSuspend io st1 k -> PSuspend io st1 (append_cont k (KDef env name KDone))
+  | VCons _ (VCons _ VNil) -> PErr "def expects a symbol" store
+  | _ -> PErr "def expects a name and a value" store
+
+special_set_raw : (EvalFn, Store, EnvRef, Value) -> PureRes
+let special_set_raw (ev, store, env, args) =
+  match args with
+  | VCons (VSymbol name) (VCons val_form VNil) ->
+    if not (env_has_pure store env name) then
+      PErr "undefined variable: \{name}" store
+    else
+      match ev (store, env, XRaw val_form) with
+      | POk val env1 st1 ->
+        match env_set_pure st1 env1 name val with
+        | Some (env2, st2) -> POk VNil env2 st2
+        | None -> PErr "cannot set undefined variable: \{name}" st1
+      | PErr m st1 -> PErr m st1
+      | PSuspend io st1 k -> PSuspend io st1 (append_cont k (KSet env name KDone))
+  | VCons _ (VCons _ VNil) -> PErr "set! expects a symbol" store
+  | _ -> PErr "set! expects a name and a value" store
+
+special_if_raw : (EvalFn, Store, EnvRef, Value) -> XStep
+let special_if_raw (ev, store, env, args) =
+  match args with
+  | VCons cond (VCons then_f VNil) ->
+    eval_if_val store env (ev (store, env, XRaw cond)) (XRaw then_f, XLit VNil)
+  | VCons cond (VCons then_f (VCons else_f VNil)) ->
+    eval_if_val store env (ev (store, env, XRaw cond)) (XRaw then_f, XRaw else_f)
+  | _ -> XRes (PErr "if expects a condition, a then and an else" store)
+
+special_do_raw : (EvalFn, Store, EnvRef, Value) -> XStep
+let special_do_raw (ev, store, env, forms) =
+  let mut cur = forms
+  let mut cur_env = env
+  let mut st = store
+  let mut out = XRes (POk VNil env store)
+  loop {
+    match cur with
+    | VNil ->
+      out = XRes (POk VNil cur_env st)
+      break
+    | VCons form VNil ->
+      out = XTail cur_env (XRaw form) st false
+      break
+    | VCons form rest ->
+      match ev (st, cur_env, XRaw form) with
+      | POk _ env1 st1 ->
+        cur_env = env1
+        st = st1
+        cur = rest
+      | PErr m st1 ->
+        out = XRes (PErr m st1)
+        break
+      | PSuspend io st1 k ->
+        out = XRes (PSuspend io st1 (append_cont k (KDo cur_env rest KDone)))
+        break
+    | _ ->
+      out = XRes (PErr "invalid do body" st)
+      break
+  }
+  out
+
+apply_unary_val : (EvalFn, UnaryKind, Store, EnvRef, Value) -> XStep
+let apply_unary_val (ev, ukind, store, env, val) =
+  match ukind with
+  | UCar -> XRes (finish_car store env val)
+  | UCdr -> XRes (finish_cdr store env val)
+  | UEval -> XTail env (XRaw val) store false
+  | UTypeOf -> XRes (POk (VString (type_name val)) env store)
+  | UPrint -> XRes (PSuspend (IOPrint val) store (KRestoreEnv env KDone))
+  | USymbol -> XRes (finish_symbol store env val)
+  | ULoadEval -> XRes (finish_load_path store env val)
+  | ULoadForms -> special_do_raw (ev, store, env, val)
+  | URaise -> XRes (PErr (show_value val) store)
+  | UExpandLoop -> expand_loop (ev, store, env, val)
+
+special_unary_raw : (EvalFn, Store, EnvRef, Special, Value) -> XStep
+let special_unary_raw (ev, store, env, form, args) =
+  match args with
+  | VCons expr VNil ->
+    match form with
+    | SQuote -> XRes (POk expr env store)
+    | SExpandMacro -> expand_loop (ev, store, env, expr)
+    | _ ->
+      match special_to_unary form with
+      | Some ukind ->
+        match ev (store, env, XRaw expr) with
+        | POk val env1 st1 -> apply_unary_val (ev, ukind, st1, env1, val)
+        | PErr m st1 -> XRes (PErr m st1)
+        | PSuspend io st1 k -> XRes (PSuspend io st1 (append_cont k (KUnary ukind env KDone)))
+      | None -> XRes (PErr "unexpected special form" store)
+  | _ -> XRes (PErr (unary_arity_err form) store)
+
+special_fn_raw : (Store, EnvRef, Special, Value) -> PureRes
+let special_fn_raw (store, env, form, args) =
+  match args with
+  | VCons pform (VCons body VNil) ->
+    let cap = if form == SLambda then Some env else None
+    match compile_fn store.root store.next_site form (pform, body, cap) with
+    | Ok (fn, next_sid) ->
+      let st1 = { ...store; next_site = next_sid }
+      let val =
+        match form with
+        | SLambda -> VLambda fn
+        | SDambda -> VDambda fn
+        | _ -> VMacro fn
+      POk val env st1
+    | Err (EvalError m) -> PErr m store
+  | _ ->
+    match form with
+    | SLambda -> PErr "lambda expects arguments and a body" store
+    | SDambda -> PErr "dambda expects arguments and a body" store
+    | _ -> PErr "macro expects arguments and a body" store
+
+special_raw : (EvalFn, Store, EnvRef, Special, Value) -> XStep
+let special_raw (ev, store, env, form, args) =
+  match form with
+  | SIf -> special_if_raw (ev, store, env, args)
+  | SDo -> special_do_raw (ev, store, env, args)
+  | SCons ->
+    match args with
+    | VCons h (VCons t VNil) -> XRes (eval_cons_raw (ev, store, env, XRaw h, XRaw t))
+    | _ -> XRes (PErr "cons expects two arguments" store)
+  | SDef -> XRes (special_def_raw (ev, store, env, args))
+  | SSet -> XRes (special_set_raw (ev, store, env, args))
+  | SLambda | SDambda | SMacro -> XRes (special_fn_raw (store, env, form, args))
+  | SRead -> XRes (PSuspend IORead store (KRestoreEnv env KDone))
+  | _ -> special_unary_raw (ev, store, env, form, args)
+
+eval_call_resolved_raw : (EvalFn, Store, EnvRef, Value, Value) -> XStep
+let eval_call_resolved_raw (ev, store, env, head, args) =
+  match head with
+  | VLambda fn -> eval_raw_lambda_fast (ev, store, env, fn, args)
+  | VDambda fn -> eval_raw_args_list (ev, store, env, VDambda fn, args)
+  | VSpecial form -> special_raw (ev, store, env, form, args)
+  | VOp op ->
+    match args with
+    | VCons a (VCons b VNil) -> XRes (eval_binop_raw (ev, store, env, op, XRaw a, XRaw b))
+    | _ -> XRes (PErr "wrong number of arguments for \{op_name op}" store)
+  | VPred pred ->
+    match args with
+    | VCons a (VCons b VNil) -> XRes (eval_pred_raw (ev, store, env, pred, XRaw a, XRaw b))
+    | _ -> XRes (PErr "wrong number of arguments for \{pred_name pred}" store)
+  | other -> XRes (PErr "cannot call \{show_value other} as a function" store)
+
+step_raw : (EvalFn, Store, EnvRef, Value) -> XStep
+let step_raw (ev, store, env, raw) =
+  match raw with
+  | VSymbol name ->
+    match env_lookup_pure store env name with
+    | Some found -> XRes (POk found env store)
+    | None -> XRes (PErr "undefined variable: \{name}" store)
+  | VCons (VSpecial form) args -> special_raw (ev, store, env, form, args)
+  | VCons (VOp op) (VCons a (VCons b VNil)) ->
+    XRes (eval_binop_raw (ev, store, env, op, XRaw a, XRaw b))
+  | VCons (VPred pred) (VCons a (VCons b VNil)) ->
+    XRes (eval_pred_raw (ev, store, env, pred, XRaw a, XRaw b))
+  | VCons (VSymbol name) args ->
+    match env_lookup_pure store env name with
+    | Some (VMacro macro) -> expand_to_xstep (ev, store, env, macro, args)
+    | Some found -> eval_call_resolved_raw (ev, store, env, found, args)
+    | None -> XRes (PErr "undefined variable: \{name}" store)
+  | VCons head args ->
+    match ev (store, env, XRaw head) with
+    | POk val env1 st1 -> eval_call_resolved_raw (ev, st1, env1, val, args)
+    | PErr m st1 -> XRes (PErr m st1)
+    | PSuspend io st1 k -> XRes (PSuspend io st1 (append_cont k (KCall (CRHead args) env KDone)))
+  | other -> XRes (POk other env store)
+
+eval_call_d1 : (EvalFn, Store, EnvRef, String, Expr, Value) -> XStep
+let eval_call_d1 (ev, store, env, name, a1, raw_args) =
+  match env_lookup_pure store env name with
+  | Some (VLambda fn) -> eval_fn1_with (ev, store, env, fn, a1)
+  | Some (VMacro macro) -> expand_to_xstep (ev, store, env, macro, raw_args)
+  | Some other -> eval_call_resolved_raw (ev, store, env, other, raw_args)
+  | None -> XRes (PErr "undefined variable: \{name}" store)
+
+eval_call_d2 : (EvalFn, Store, EnvRef, String, Expr, Expr, Value) -> XStep
+let eval_call_d2 (ev, store, env, name, a1, a2, raw_args) =
+  match env_lookup_pure store env name with
+  | Some (VLambda fn) -> eval_fn2_with (ev, store, env, fn, a1, a2)
+  | Some (VMacro macro) -> expand_to_xstep (ev, store, env, macro, raw_args)
+  | Some other -> eval_call_resolved_raw (ev, store, env, other, raw_args)
+  | None -> XRes (PErr "undefined variable: \{name}" store)
+
+eval_call_d3 : (EvalFn, Store, EnvRef, String, Expr, Expr, Expr, Value) -> XStep
+let eval_call_d3 (ev, store, env, name, a1, a2, a3, raw_args) =
+  match env_lookup_pure store env name with
+  | Some (VLambda fn) -> eval_fn3_with (ev, store, env, fn, a1, a2, a3)
+  | Some (VMacro macro) -> expand_to_xstep (ev, store, env, macro, raw_args)
+  | Some other -> eval_call_resolved_raw (ev, store, env, other, raw_args)
+  | None -> XRes (PErr "undefined variable: \{name}" store)
+
+eval_call_dn : (EvalFn, Store, EnvRef, String, List Expr, Value) -> XStep
+let eval_call_dn (ev, store, env, name, args, raw_args) =
+  match env_lookup_pure store env name with
+  | Some (VLambda fn) -> eval_expr_list (ev, store, env, VLambda fn, args)
+  | Some (VMacro macro) -> expand_to_xstep (ev, store, env, macro, raw_args)
+  | Some other -> eval_call_resolved_raw (ev, store, env, other, raw_args)
+  | None -> XRes (PErr "undefined variable: \{name}" store)

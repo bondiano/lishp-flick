@@ -1,0 +1,395 @@
+/// Hot compiled direct-style evaluator over pre-analyzed `Expr` trees with
+/// positional local frames, in-place tail-call optimization, and fast-path
+/// calls, branches, and arithmetic.
+module Lishp.Eval.Core exposing (
+  eval_arg,
+  eval_arg_call,
+  eval_x,
+  xstep_to_res,
+  eval_value_pure,
+  eval_do_pure,
+)
+
+import Lishp.Eval.Call exposing (..)
+import Lishp.Eval.Raw exposing (..)
+import Lishp.Eval.Types exposing (..)
+import Lishp.Value exposing (..)
+import Lishp.Value.Env exposing (..)
+
+rec {
+  eval_arg_call : EvalFn
+  let eval_arg_call (s, e, x) = eval_arg s e x
+
+  eval_arg : Store -> EnvRef -> Expr -> PureRes
+  let eval_arg store env expr =
+    match expr with
+    | XLit v -> POk v env store
+    | XLocal idx -> POk (local_slot idx env) env store
+    | XSubLI idx k -> eval_sub_li store env idx k
+    | XAddLI idx k -> eval_add_li store env idx k
+    | XUpval hops idx -> POk (upval_slot hops idx env) env store
+    | XGlobal name -> lookup_global store env name
+    | XLambda tmpl -> POk (VLambda { ...tmpl; env = Some env }) env store
+    | XCar (XLocal idx) -> finish_car store env (local_slot idx env)
+    | XCdr (XLocal idx) -> finish_cdr store env (local_slot idx env)
+    | _ -> eval_arg_more store env expr
+
+  eval_arg_more : Store -> EnvRef -> Expr -> PureRes
+  let eval_arg_more store env expr =
+    match expr with
+    | XAliasLambda name tmpl _ ->
+      match frame_get name store.root with
+      | Some (VSpecial SLambda) -> POk (VLambda { ...tmpl; env = Some env }) env store
+      | _ -> eval_x store env expr
+    | XRaw raw ->
+      match eval_raw_atom store env raw with
+      | Some res -> res
+      | None -> eval_x store env expr
+    | _ -> eval_x store env expr
+
+  eval_x_binop : Store -> EnvRef -> Op -> (Expr, Expr) -> PureRes
+  let eval_x_binop store env op (a, b) =
+    match eval_arg store env a with
+    | POk av env1 st1 ->
+      match eval_arg st1 env1 b with
+      | POk bv env2 st2 -> finish_op st2 env2 op (av, bv)
+      | PErr m st2 -> PErr m st2
+      | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KBin (BKOpApply op av) env1 KDone))
+    | PErr m st1 -> PErr m st1
+    | PSuspend io st1 k -> PSuspend io st1 (append_cont k (KBin (BKOpR op b) env KDone))
+
+  eval_x_pred : Store -> EnvRef -> Pred -> (Expr, Expr) -> PureRes
+  let eval_x_pred store env pred (a, b) =
+    match eval_arg store env a with
+    | POk av env1 st1 ->
+      match eval_arg st1 env1 b with
+      | POk bv env2 st2 -> finish_pred st2 env2 pred (av, bv)
+      | PErr m st2 -> PErr m st2
+      | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KBin (BKPredApply pred av) env1 KDone))
+    | PErr m st1 -> PErr m st1
+    | PSuspend io st1 k -> PSuspend io st1 (append_cont k (KBin (BKPredR pred b) env KDone))
+
+  eval_x_cons : Store -> EnvRef -> Expr -> Expr -> PureRes
+  let eval_x_cons store env a b =
+    match eval_arg store env a with
+    | POk hv env1 st1 ->
+      match eval_arg st1 env1 b with
+      | POk tv env2 st2 -> finish_cons st2 env2 hv tv
+      | PErr m st2 -> PErr m st2
+      | PSuspend io st2 k -> PSuspend io st2 (append_cont k (KBin (BKConsApply hv) env1 KDone))
+    | PErr m st1 -> PErr m st1
+    | PSuspend io st1 k -> PSuspend io st1 (append_cont k (KBin (BKConsR b) env KDone))
+
+  eval_x_if : Store -> EnvRef -> Expr -> (Expr, Expr) -> XStep
+  let eval_x_if store env cond (t, e) =
+    match cond with
+    | XBinPred PLt a b ->
+      match eval_arg store env a with
+      | POk (VInt x) env1 st1 ->
+        match eval_arg st1 env1 b with
+        | POk (VInt y) env2 st2 -> XTail env2 (if x < y then t else e) st2 false
+        | POk bv env2 st2 -> eval_if_val st2 env2 (finish_pred st2 env2 PLt (VInt x, bv)) (t, e)
+        | PErr m st2 -> XRes (PErr m st2)
+        | PSuspend io st2 k ->
+          let k1 = KBin (BKPredApply PLt (VInt x)) env1 (KIf env1 t e KDone)
+          XRes (PSuspend io st2 (append_cont k k1))
+      | other -> eval_if_pred_fallback other PLt b (env, t, e)
+    | _ -> eval_if_val store env (eval_arg store env cond) (t, e)
+
+  eval_if_pred_fallback : PureRes -> Pred -> Expr -> (EnvRef, Expr, Expr) -> XStep
+  let eval_if_pred_fallback a_res pred b (env, t, e) =
+    match a_res with
+    | POk av env1 st1 ->
+      match eval_arg st1 env1 b with
+      | POk bv env2 st2 -> eval_if_val st2 env2 (finish_pred st2 env2 pred (av, bv)) (t, e)
+      | PErr m st2 -> XRes (PErr m st2)
+      | PSuspend io st2 k ->
+        let k1 = KBin (BKPredApply pred av) env1 (KIf env1 t e KDone)
+        XRes (PSuspend io st2 (append_cont k k1))
+    | PErr m st1 -> XRes (PErr m st1)
+    | PSuspend io st1 k ->
+      let k1 = KBin (BKPredR pred b) env (KIf env t e KDone)
+      XRes (PSuspend io st1 (append_cont k k1))
+
+  eval_g1_fixed : Store -> EnvRef -> Fn -> Expr -> XStep
+  let eval_g1_fixed store env fn a1 =
+    let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+    match eval_arg store env a1 with
+    | POk v1 _ st1 -> XTail (F1 fn.slots v1 cap) fn.code st1 true
+    | PErr m st1 -> XRes (PErr m st1)
+    | PSuspend io st1 k ->
+      let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [] }
+      XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+  eval_g2_fixed : Store -> EnvRef -> Fn -> (Expr, Expr) -> XStep
+  let eval_g2_fixed store env fn (a1, a2) =
+    let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+    match eval_arg store env a1 with
+    | POk v1 env1 st1 ->
+      match eval_arg st1 env1 a2 with
+      | POk v2 _ st2 -> XTail (F2 fn.slots v1 v2 cap) fn.code st2 true
+      | PErr m st2 -> XRes (PErr m st2)
+      | PSuspend io st2 k ->
+        let cr = CRCallVals { fn_val = VLambda fn; done = [v1]; rem = [] }
+        XRes (PSuspend io st2 (append_cont k (KCall cr env1 KDone)))
+    | PErr m st1 -> XRes (PErr m st1)
+    | PSuspend io st1 k ->
+      let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [a2] }
+      XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+  eval_g3_fixed : Store -> EnvRef -> Fn -> (Expr, Expr, Expr) -> XStep
+  let eval_g3_fixed store env fn (a1, a2, a3) =
+    let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+    match eval_arg store env a1 with
+    | POk v1 env1 st1 ->
+      match eval_arg st1 env1 a2 with
+      | POk v2 env2 st2 ->
+        match eval_arg st2 env2 a3 with
+        | POk v3 _ st3 -> XTail (F3 fn.slots v1 v2 v3 cap) fn.code st3 true
+        | PErr m st3 -> XRes (PErr m st3)
+        | PSuspend io st3 k ->
+          let cr = CRCallVals { fn_val = VLambda fn; done = [v1, v2]; rem = [] }
+          XRes (PSuspend io st3 (append_cont k (KCall cr env2 KDone)))
+      | PErr m st2 -> XRes (PErr m st2)
+      | PSuspend io st2 k ->
+        let cr = CRCallVals { fn_val = VLambda fn; done = [v1]; rem = [a3] }
+        XRes (PSuspend io st2 (append_cont k (KCall cr env1 KDone)))
+    | PErr m st1 -> XRes (PErr m st1)
+    | PSuspend io st1 k ->
+      let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [a2, a3] }
+      XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+  eval_fn1_fast : Store -> EnvRef -> Fn -> Expr -> XStep
+  let eval_fn1_fast store env fn a1 =
+    if not fn.mutable && fn.arity == 1 && not (is_variadic fn.rest) then
+      eval_g1_fixed store env fn a1
+    else if not fn.mutable && fn.arity == 0 && is_variadic fn.rest then
+      eval_g1_var0 (eval_arg_call, store, env, fn, a1)
+    else
+      eval_expr_list (eval_arg_call, store, env, VLambda fn, [a1])
+
+  eval_fn2_fast : Store -> EnvRef -> Fn -> (Expr, Expr) -> XStep
+  let eval_fn2_fast store env fn (a1, a2) =
+    if not fn.mutable && fn.arity == 2 && not (is_variadic fn.rest) then
+      eval_g2_fixed store env fn (a1, a2)
+    else if not fn.mutable && fn.arity == 0 && is_variadic fn.rest then
+      eval_g2_var0 (eval_arg_call, store, env, fn, a1, a2)
+    else if not fn.mutable && fn.arity == 1 && is_variadic fn.rest then
+      eval_g2_var1 (eval_arg_call, store, env, fn, a1, a2)
+    else
+      eval_expr_list (eval_arg_call, store, env, VLambda fn, [a1, a2])
+
+  eval_fn3_fast : Store -> EnvRef -> Fn -> (Expr, Expr, Expr) -> XStep
+  let eval_fn3_fast store env fn (a1, a2, a3) =
+    if not fn.mutable && fn.arity == 3 && not (is_variadic fn.rest) then
+      eval_g3_fixed store env fn (a1, a2, a3)
+    else if not fn.mutable && fn.arity == 0 && is_variadic fn.rest then
+      eval_g3_var0 (eval_arg_call, store, env, fn, a1, a2, a3)
+    else if not fn.mutable && fn.arity == 1 && is_variadic fn.rest then
+      eval_g3_var1 (eval_arg_call, store, env, fn, a1, a2, a3)
+    else
+      eval_expr_list (eval_arg_call, store, env, VLambda fn, [a1, a2, a3])
+
+  eval_call_g1 : Store -> EnvRef -> String -> (Expr, CallSite) -> XStep
+  let eval_call_g1 store env name (a1, site) =
+    match frame_get name store.root with
+    | Some (VLambda fn) -> eval_fn1_fast store env fn a1
+    | Some (VDambda fn) -> eval_dambda1_fast (eval_arg_call, store, env, fn, a1)
+    | Some (VMacro macro) -> eval_global_macro (eval_arg_call, store, env, macro, site)
+    | Some other -> eval_call_resolved_raw (eval_arg_call, store, env, other, site.raw_args)
+    | None -> XRes (PErr "undefined variable: \{name}" store)
+
+  eval_call_g2 : Store -> EnvRef -> String -> (Expr, Expr, CallSite) -> XStep
+  let eval_call_g2 store env name (a1, a2, site) =
+    match frame_get name store.root with
+    | Some (VLambda fn) -> eval_fn2_fast store env fn (a1, a2)
+    | Some (VMacro macro) -> eval_global_macro (eval_arg_call, store, env, macro, site)
+    | Some other -> eval_call_resolved_raw (eval_arg_call, store, env, other, site.raw_args)
+    | None -> XRes (PErr "undefined variable: \{name}" store)
+
+  eval_call_g3 : Store -> EnvRef -> String -> (Expr, Expr, Expr, CallSite) -> XStep
+  let eval_call_g3 store env name (a1, a2, a3, site) =
+    match frame_get name store.root with
+    | Some (VLambda fn) -> eval_fn3_fast store env fn (a1, a2, a3)
+    | Some (VMacro macro) -> eval_global_macro (eval_arg_call, store, env, macro, site)
+    | Some other -> eval_call_resolved_raw (eval_arg_call, store, env, other, site.raw_args)
+    | None -> XRes (PErr "undefined variable: \{name}" store)
+
+  eval_call_gn : Store -> EnvRef -> String -> (List Expr, CallSite) -> XStep
+  let eval_call_gn store env name (args, site) =
+    match frame_get name store.root with
+    | Some (VLambda fn) -> eval_expr_list (eval_arg_call, store, env, VLambda fn, args)
+    | Some (VMacro macro) -> eval_global_macro (eval_arg_call, store, env, macro, site)
+    | Some other -> eval_call_resolved_raw (eval_arg_call, store, env, other, site.raw_args)
+    | None -> XRes (PErr "undefined variable: \{name}" store)
+
+  eval_alias_lambda : Store -> EnvRef -> String -> (Fn, CallSite) -> XStep
+  let eval_alias_lambda store env name (tmpl, site) =
+    match frame_get name store.root with
+    | Some (VSpecial SLambda) -> XRes (POk (VLambda { ...tmpl; env = Some env }) env store)
+    | Some (VMacro macro) -> eval_global_macro (eval_arg_call, store, env, macro, site)
+    | Some other -> eval_call_resolved_raw (eval_arg_call, store, env, other, site.raw_args)
+    | None -> XRes (PErr "undefined variable: \{name}" store)
+
+  eval_call_dyn : Store -> EnvRef -> Expr -> List Expr -> XStep
+  let eval_call_dyn store env head args =
+    match eval_arg store env head with
+    | POk fn_val env1 st1 -> eval_expr_list (eval_arg_call, st1, env1, fn_val, args)
+    | PErr m st1 -> XRes (PErr m st1)
+    | PSuspend io st1 k -> XRes (PSuspend io st1 (append_cont k (KCall (CRHeadX args) env KDone)))
+
+  eval_call_x1 : Store -> EnvRef -> Expr -> Expr -> XStep
+  let eval_call_x1 store env head a1 =
+    match eval_arg store env head with
+    | POk (VLambda fn) env1 st1 -> eval_fn1_fast st1 env1 fn a1
+    | POk other env1 st1 -> eval_expr_list (eval_arg_call, st1, env1, other, [a1])
+    | PErr m st1 -> XRes (PErr m st1)
+    | PSuspend io st1 k -> XRes (PSuspend io st1 (append_cont k (KCall (CRHeadX [a1]) env KDone)))
+
+  eval_call_x2 : Store -> EnvRef -> Expr -> (Expr, Expr) -> XStep
+  let eval_call_x2 store env head (a1, a2) =
+    match eval_arg store env head with
+    | POk (VLambda fn) env1 st1 -> eval_fn2_fast st1 env1 fn (a1, a2)
+    | POk other env1 st1 -> eval_expr_list (eval_arg_call, st1, env1, other, [a1, a2])
+    | PErr m st1 -> XRes (PErr m st1)
+    | PSuspend io st1 k ->
+      XRes (PSuspend io st1 (append_cont k (KCall (CRHeadX [a1, a2]) env KDone)))
+
+  eval_let : Store -> EnvRef -> ParamList -> (Expr, Expr) -> XStep
+  let eval_let store env ps (e1, e2) =
+    match eval_arg store env e1 with
+    | POk val env1 st1 ->
+      let st2 =
+        match ps with
+        | PCons name _ -> bind_closure_cell st1 env1 name val
+        | PNil -> st1
+      XTail (F1 ps val env1) e2 st2 false
+    | PErr m st1 -> XRes (PErr m st1)
+    | PSuspend io st1 k -> XRes (PSuspend io st1 (append_cont k (KLet env ps e2 KDone)))
+
+  eval_x_unary : Store -> EnvRef -> UnaryKind -> Expr -> PureRes
+  let eval_x_unary store env ukind a =
+    match eval_arg store env a with
+    | POk v env1 st1 ->
+      match ukind with
+      | UCar -> finish_car st1 env1 v
+      | UCdr -> finish_cdr st1 env1 v
+      | UTypeOf -> POk (VString (type_name v)) env1 st1
+      | _ -> POk v env1 st1
+    | PErr m st1 -> PErr m st1
+    | PSuspend io st1 k -> PSuspend io st1 (append_cont k (KUnary ukind env KDone))
+
+  eval_set_do : Store -> EnvRef -> String -> (Expr, Expr) -> XStep
+  let eval_set_do store env name (val_e, next_e) =
+    if not (env_has_pure store env name) then
+      XRes (PErr "undefined variable: \{name}" store)
+    else
+      match eval_arg store env val_e with
+      | POk val env1 st1 ->
+        match env_set_pure st1 env1 name val with
+        | Some (env2, st2) -> XTail env2 next_e st2 false
+        | None -> XRes (PErr "cannot set undefined variable: \{name}" st1)
+      | PErr m st1 -> XRes (PErr m st1)
+      | PSuspend io st1 k -> XRes (PSuspend io st1 (append_cont k (KSetDo env name next_e KDone)))
+
+  step_x_extra : Store -> EnvRef -> Expr -> XStep
+  let step_x_extra store env expr =
+    match expr with
+    | XTypeOf a -> XRes (eval_x_unary store env UTypeOf a)
+    | XAliasLambda name tmpl site -> eval_alias_lambda store env name (tmpl, site)
+    | XCall0 h -> eval_call_dyn store env h []
+    | XCall3 h a1 a2 a3 -> eval_call_dyn store env h [a1, a2, a3]
+    | XCallN h args -> eval_call_dyn store env h args
+    | _ -> XRes (POk VNil env store)
+
+  step_x_cold : Store -> EnvRef -> Expr -> XStep
+  let step_x_cold store env expr =
+    match expr with
+    | XSetDo name val_e next_e -> eval_set_do store env name (val_e, next_e)
+    | XCallD1 name a1 raw -> eval_call_d1 (eval_arg_call, store, env, name, a1, raw)
+    | XCallD2 name a1 a2 raw -> eval_call_d2 (eval_arg_call, store, env, name, a1, a2, raw)
+    | XCallD3 name a1 a2 a3 raw -> eval_call_d3 (eval_arg_call, store, env, name, a1, a2, a3, raw)
+    | XCallDN name args raw -> eval_call_dn (eval_arg_call, store, env, name, args, raw)
+    | XGlobal name -> XRes (lookup_global store env name)
+    | XDyn name -> lookup_dyn_step store env name
+    | XSubLI idx k -> XRes (eval_sub_li store env idx k)
+    | XAddLI idx k -> XRes (eval_add_li store env idx k)
+    | _ -> step_x_extra store env expr
+
+  step_x_mid : Store -> EnvRef -> Expr -> XStep
+  let step_x_mid store env expr =
+    match expr with
+    | XBinOp op a b -> XRes (eval_x_binop store env op (a, b))
+    | XBinPred pred a b -> XRes (eval_x_pred store env pred (a, b))
+    | XCall1 h a1 -> eval_call_x1 store env h a1
+    | XCall2 h a1 a2 -> eval_call_x2 store env h (a1, a2)
+    | XCallGN name args site -> eval_call_gn store env name (args, site)
+    | XCar a -> XRes (eval_x_unary store env UCar a)
+    | XCdr a -> XRes (eval_x_unary store env UCdr a)
+    | XCons a b -> XRes (eval_x_cons store env a b)
+    | XRaw raw -> step_raw (eval_arg_call, store, env, raw)
+    | _ -> step_x_cold store env expr
+
+  step_x : Store -> EnvRef -> Expr -> XStep
+  let step_x store env expr =
+    match expr with
+    | XCallG1 name a1 site -> eval_call_g1 store env name (a1, site)
+    | XCallG2 name a1 a2 site -> eval_call_g2 store env name (a1, a2, site)
+    | XCallG3 name a1 a2 a3 site -> eval_call_g3 store env name (a1, a2, a3, site)
+    | XIf cond t e -> eval_x_if store env cond (t, e)
+    | XIfLtLI idx k t e -> eval_if_lt_li store env (idx, k) (t, e)
+    | XIfEqLI idx k t e -> eval_if_eq_li store env (idx, k) (t, e)
+    | XIfEqLNil idx t e -> eval_if_eq_lnil store env idx (t, e)
+    | XIfCmpLL pred i j t e -> eval_if_cmp_ll store env pred (i, j, t, e)
+    | XLet ps e1 e2 -> eval_let store env ps (e1, e2)
+    | _ -> step_x_mid store env expr
+
+  /// Evaluates a compiled `Expr` with in-place tail-call optimization.
+  eval_x : Store -> EnvRef -> Expr -> PureRes
+  let eval_x init_store init_env init_expr =
+    let mut st = init_store
+    let mut env = init_env
+    let mut expr = init_expr
+    let mut in_callee = false
+    let mut out = POk VNil init_env init_store
+    loop {
+      match expr with
+      | XLit v ->
+        out = POk v (ret_env init_env env in_callee) st
+        break
+      | XLocal idx ->
+        out = POk (local_slot idx env) (ret_env init_env env in_callee) st
+        break
+      | XUpval hops idx ->
+        out = POk (upval_slot hops idx env) (ret_env init_env env in_callee) st
+        break
+      | XLambda tmpl ->
+        out = POk (VLambda { ...tmpl; env = Some env }) (ret_env init_env env in_callee) st
+        break
+      | _ ->
+        match step_x st env expr with
+        | XTail next_env next_expr next_st entered ->
+          if entered then in_callee = true
+          env = next_env
+          expr = next_expr
+          st = next_st
+        | XRes res ->
+          out = finalize_res init_env in_callee res
+          break
+    }
+    out
+}
+
+xstep_to_res : EnvRef -> XStep -> PureRes
+let xstep_to_res caller = fun
+  | XTail next_env next_expr st entered ->
+    let res = eval_x st next_env next_expr
+    finalize_res caller entered res
+  | XRes r -> r
+
+eval_value_pure : Store -> EnvRef -> Value -> PureRes
+let eval_value_pure store env value = eval_x store env (XRaw value)
+
+eval_do_pure : Store -> EnvRef -> Value -> PureRes
+let eval_do_pure store env forms =
+  xstep_to_res env (special_do_raw (eval_arg_call, store, env, forms))

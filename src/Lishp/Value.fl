@@ -1,9 +1,9 @@
-/// The values a Lishp program computes, and the environments closures keep.
+/// The values a Lishp program computes, compiled `Expr` nodes, and the
+/// environments closures keep.
 module Lishp.Value exposing (..)
 
 import BigInt
 import EqHash
-import Fail
 import HashMap
 import Ref
 
@@ -11,30 +11,32 @@ import Ref
 type error EvalError = EvalError String
   deriving Eq, Show
 
-type Value =
-  | VNil
-  | VInt BigInt
-  | VFloat Float
-  | VBool Bool
-  | VString String
-  | VSymbol String
-  | VList (List Value)
-  | VLambda Fn
-  | VDambda Fn
-  | VMacro Fn
-  | VSpecial Special
-  | VOp Op
-  | VPred Pred
+/// Parameter names stored as a lightweight linked list (no hashing needed).
+type ParamList = PNil | PCons String ParamList
 
-/// A function: its parameters, its body and, for a lexically scoped one, the
-/// environment it was built in.
-type alias Fn = { params : List String; rest : Option String; body : Value; env : Option Env }
+/// Optional variadic rest parameter name.
+type RestParam = RNone | RSome String
 
-/// Bindings stored in a single environment frame.
-type alias Frame = HashMap.HashMap EqHash.Canonical String Value
+/// Temporary macro argument bindings layered over a non-cell frame.
+type Bindings = BEnd | BEntry String Value Bindings
 
-/// A frame of bindings and the chain it looks up through.
-type Env = Env { frame : Ref Frame; parent : Option Env }
+/// Compile-time lexical scope stack for resolving local and upvalue slots.
+type CEnv = CRoot | CDyn | CFrame ParamList CEnv
+
+/// Static metadata attached to a global call site for guarded macro caching.
+type alias CallSite = { id : Int; cenv : CEnv; raw_args : Value }
+
+/// Cached compiled macro expansion keyed by site id and validated by store generations.
+type alias MacroCacheEntry = { root_gen : Int; cell_gen : Int; code : Expr }
+
+/// Native hash map indexing cached macro expansions by call site id.
+type alias MacroCache = HashMap.HashMap EqHash.Canonical Int MacroCacheEntry
+
+/// Native hash map backing global and mutable cell frames.
+type alias FrameMap = HashMap.HashMap EqHash.Canonical String Value
+
+/// Native hash map indexing non-root mutable cells by id.
+type alias CellMap = HashMap.HashMap EqHash.Canonical Int FrameMap
 
 type Special =
   | SDef
@@ -64,45 +66,207 @@ type Op = OAdd | OSub | OMul | ODiv | OMod | OConcat
 type Pred = PEq | PLt | PGt
   deriving Eq
 
-/// The value of a list: the empty list is `nil`.
-list_value : List Value -> Value
-let list_value = fun
-  | [] -> VNil
-  | items -> VList items
+/// Pre-analyzed expression tree for fast evaluation without AST list chasing.
+type Expr =
+  | XLit Value
+  | XLocal Int
+  | XUpval Int Int
+  | XGlobal String
+  | XDyn String
+  | XIf Expr Expr Expr
+  | XIfLtLI Int Int Expr Expr
+  | XIfEqLI Int Int Expr Expr
+  | XIfEqLNil Int Expr Expr
+  | XIfCmpLL Pred Int Int Expr Expr
+  | XSubLI Int Int
+  | XAddLI Int Int
+  | XBinOp Op Expr Expr
+  | XBinPred Pred Expr Expr
+  | XCar Expr
+  | XCdr Expr
+  | XCons Expr Expr
+  | XTypeOf Expr
+  | XLet ParamList Expr Expr
+  | XSetDo String Expr Expr
+  | XLambda Fn
+  | XCall0 Expr
+  | XCall1 Expr Expr
+  | XCall2 Expr Expr Expr
+  | XCall3 Expr Expr Expr Expr
+  | XCallN Expr (List Expr)
+  | XCallG1 String Expr CallSite
+  | XCallG2 String Expr Expr CallSite
+  | XCallG3 String Expr Expr Expr CallSite
+  | XCallGN String (List Expr) CallSite
+  | XAliasLambda String Fn CallSite
+  | XCallD1 String Expr Value
+  | XCallD2 String Expr Expr Value
+  | XCallD3 String Expr Expr Expr Value
+  | XCallDN String (List Expr) Value
+  | XRaw Value
+
+type Value =
+  | VNil
+  | VInt Int
+  | VBigInt BigInt
+  | VFloat Float
+  | VBool Bool
+  | VString String
+  | VSymbol String
+  | VCons Value Value
+  | VLambda Fn
+  | VDambda Fn
+  | VMacro Fn
+  | VSpecial Special
+  | VOp Op
+  | VPred Pred
+
+/// A lexical frame chain: positional slot frames (`F1..F3`, `FMany`) carrying
+/// parameter names for O(1) indexed access plus dynamic/eval lookup, and
+/// `HashMap`-backed cells (`ERoot`, `ECell`) for mutable scopes.
+type EnvRef =
+  | ENone
+  | ERoot
+  | ECell Int EnvRef
+  | F1 ParamList Value EnvRef
+  | F2 ParamList Value Value EnvRef
+  | F3 ParamList Value Value Value EnvRef
+  | FMany ParamList (List Value) EnvRef
+  | EMacro Bindings EnvRef
+
+/// Pure store of mutable frames: the global root frame lives directly in `root`.
+type alias Store = {
+  root : FrameMap
+  cells : CellMap
+  macro_cache : MacroCache
+  next_id : Int
+  next_site : Int
+  root_gen : Int
+  cell_gen : Int
+}
+
+/// A function: its parameters, original body (for printing), compiled `Expr`,
+/// captured environment, whether calls require a mutable heap cell, and free
+/// symbols (for pure macro cache validation).
+type alias Fn = {
+  params : ParamList
+  slots : ParamList
+  free : ParamList
+  arity : Int
+  rest : RestParam
+  body : Value
+  code : Expr
+  env : Option EnvRef
+  mutable : Bool
+}
+
+/// Top-level mutable handle bridging external callers (`EvalTest`, REPL, CLI)
+/// to the pure `Store` / `EnvRef` representation.
+type alias EnvState = { store : Store; env : EnvRef }
+
+type Env = Env (Ref EnvState)
+
+/// Pre-allocated boolean values to avoid repeated boxing on comparisons.
+v_true : Value
+let v_true = VBool true
+
+v_false : Value
+let v_false = VBool false
+
+v_bool : Bool -> Value
+let v_bool b = if b then v_true else v_false
+
+is_variadic : RestParam -> Bool
+let is_variadic = fun
+  | RNone -> false
+  | RSome _ -> true
+
+is_root_env : Option EnvRef -> Bool
+let is_root_env = fun
+  | Some ERoot -> true
+  | _ -> false
+
+default_val : Option Value -> Value
+let default_val = fun
+  | Some v -> v
+  | None -> VNil
+
+default_env : EnvRef -> Option EnvRef -> EnvRef
+let default_env fallback = fun
+  | Some e -> e
+  | None -> fallback
+
+reverse_cons : Value -> Value
+let reverse_cons items =
+  let mut cur = items
+  let mut acc = VNil
+  loop {
+    match cur with
+    | VCons h t ->
+      acc = VCons h acc
+      cur = t
+    | _ -> break
+  }
+  acc
+
+cons_length : Value -> Int
+let cons_length items =
+  let mut cur = items
+  let mut n = 0
+  loop {
+    match cur with
+    | VCons _ t ->
+      n = n + 1
+      cur = t
+    | _ -> break
+  }
+  n
+
+empty_frame : FrameMap
+let empty_frame = HashMap.empty
+
+store_empty : Store
+let store_empty = {
+  root = HashMap.empty
+  cells = HashMap.empty
+  macro_cache = HashMap.empty
+  next_id = 1
+  next_site = 1
+  root_gen = 0
+  cell_gen = 0
+}
+
+store_alloc_cell : Store -> FrameMap -> (Int, Store)
+let store_alloc_cell store frame =
+  let id = store.next_id
+  (id, { ...store; cells = HashMap.insert id frame store.cells; next_id = id + 1 })
+
+param_index : String -> ParamList -> Int
+let param_index name params =
+  let mut cur = params
+  let mut i = 0
+  let mut found = -1
+  loop {
+    match cur with
+    | PNil -> break
+    | PCons p rest ->
+      if p == name then
+        found = i
+        break
+      i = i + 1
+      cur = rest
+  }
+  found
 
 env_new : Option Env ->{} Env
-let env_new parent = Env { frame = Ref.make HashMap.empty; parent = parent }
-
-env_define : Env -> String -> Value ->{} Unit
-let env_define (Env e) name value = Ref.update e.frame (HashMap.insert name value)
-
-env_get : Env -> String ->{} Option Value
-let rec env_get (Env e) name =
-  match HashMap.get name (Ref.get e.frame) with
-  | Some value -> Some value
-  | None ->
-    match e.parent with
-    | Some parent -> env_get parent name
-    | None -> None
-
-env_contains : Env -> String ->{} Bool
-let rec env_contains (Env e) name =
-  HashMap.has name (Ref.get e.frame)
-    || match e.parent with
-    | Some parent -> env_contains parent name
-    | None -> false
-
-env_set : Env -> String -> Value ->{; EvalError} Unit
-let rec env_set (Env e) name value =
-  if HashMap.has name (Ref.get e.frame) then
-    Ref.update e.frame (HashMap.insert name value)
-  else
-    match e.parent with
-    | Some parent -> env_set parent name value
-    | None -> Fail.fail (EvalError "cannot set undefined variable: \{name}")
-
-env_remove : Env -> String ->{} Unit
-let env_remove (Env e) name = Ref.update e.frame (HashMap.remove name)
+let env_new parent =
+  match parent with
+  | None -> Env (Ref.make { store = store_empty; env = ERoot })
+  | Some (Env cell) ->
+    let state = Ref.get cell
+    let (id, next_store) = store_alloc_cell state.store HashMap.empty
+    Ref.set cell { ...state; store = next_store }
+    Env (Ref.make { store = next_store; env = ECell id state.env })
 
 special_name : Special -> String
 let special_name = fun
@@ -144,6 +308,7 @@ let pred_name = fun
 type_name : Value -> String
 let type_name = fun
   | VInt _ -> "integer"
+  | VBigInt _ -> "integer"
   | VFloat _ -> "double"
   | VString _ -> "string"
   | VBool _ -> "boolean"
@@ -151,7 +316,7 @@ let type_name = fun
   | VDambda _ -> "dambda"
   | VMacro _ -> "macro"
   | VNil -> "list"
-  | VList _ -> "list"
+  | VCons _ _ -> "list"
   | VSymbol _ -> "symbol"
   | VSpecial _ -> "symbol"
   | VOp _ -> "symbol"
@@ -162,24 +327,72 @@ let truthy = fun
   | VBool false | VNil -> false
   | _ -> true
 
-escape_char : String -> String
-let escape_char = fun
-  | "\n" -> "\\n"
-  | "\r" -> "\\r"
-  | "\t" -> "\\t"
-  | "\\" -> "\\\\"
-  | "\"" -> "\\\""
-  | other -> other
+needs_escape : String -> Bool
+let needs_escape text =
+  let len = String.length text
+  let mut i = 0
+  let mut found = false
+  loop {
+    if i >= len then break
+    let c = Option.with_default 0 (String.char_code_at i text)
+    if c == 10 || c == 13 || c == 9 || c == 92 || c == 34 then
+      found = true
+      break
+    i = i + 1
+  }
+  found
+
+escape_code : Int -> String
+let escape_code = fun
+  | 10 -> "\\n"
+  | 13 -> "\\r"
+  | 9 -> "\\t"
+  | 92 -> "\\\\"
+  | 34 -> "\\\""
+  | _ -> ""
 
 quote_string : String -> String
-let quote_string text = "\"" ++ String.join "" (List.map escape_char (String.chars text)) ++ "\""
+let quote_string text =
+  if not (needs_escape text) then
+    "\"\{text}\""
+  else
+    let len = String.length text
+    let mut out = "\""
+    let mut seg = 0
+    let mut i = 0
+    loop {
+      if i >= len then break
+      let c = Option.with_default 0 (String.char_code_at i text)
+      if c == 10 || c == 13 || c == 9 || c == 92 || c == 34 then
+        if i > seg then out = out ++ String.slice seg i text
+        out = out ++ escape_code c
+        seg = i + 1
+      i = i + 1
+    }
+    if len > seg then out = out ++ String.slice seg len text
+    out ++ "\""
+
+show_params_list : ParamList -> String
+let show_params_list params =
+  let mut cur = params
+  let mut out = ""
+  let mut first = true
+  loop {
+    match cur with
+    | PNil -> break
+    | PCons name rest ->
+      out = if first then name else "\{out} \{name}"
+      first = false
+      cur = rest
+  }
+  out
 
 show_params : Fn -> String
 let show_params fn =
+  let base = show_params_list fn.params
   match fn.rest with
-  | Some rest ->
-    if List.is_empty fn.params then ". \{rest}" else "\{String.join " " fn.params} . \{rest}"
-  | None -> String.join " " fn.params
+  | RSome rest -> if String.is_empty base then ". \{rest}" else "\{base} . \{rest}"
+  | RNone -> base
 
 show_bool : Bool -> String
 let show_bool = fun
@@ -190,25 +403,39 @@ rec {
   show_fn : String -> Fn -> String
   let show_fn name fn = "(\{name} (\{show_params fn}) \{show_value fn.body})"
 
+  show_cons : Value -> String
+  let show_cons items =
+    let mut cur = items
+    let mut out = "("
+    let mut first = true
+    loop {
+      match cur with
+      | VNil -> break
+      | VCons h t ->
+        let s = show_value h
+        out = if first then out ++ s else "\{out} \{s}"
+        first = false
+        cur = t
+      | _ -> break
+    }
+    out ++ ")"
+
   show_value : Value -> String
   let show_value = fun
     | VNil -> "nil"
-    | VInt n -> BigInt.to_string n
+    | VInt n -> show n
+    | VBigInt n -> BigInt.to_string n
     | VFloat f -> show f
     | VBool b -> show_bool b
     | VString s -> quote_string s
     | VSymbol name -> name
-    | VList [] -> "nil"
-    | VList items -> show_items items
+    | VCons h t -> show_cons (VCons h t)
     | VLambda fn -> show_fn "lambda" fn
     | VDambda fn -> show_fn "dambda" fn
     | VMacro fn -> show_fn "macro" fn
-    | VSpecial special -> special_name special
+    | VSpecial sp -> special_name sp
     | VOp op -> op_name op
     | VPred pred -> pred_name pred
-
-  show_items : List Value -> String
-  let show_items items = "(\{String.join " " (List.map show_value items)})"
 }
 
 /// What `print` and `_++_` insert for a value: a string without its quotes.
@@ -218,23 +445,41 @@ let repr = fun
   | other -> show_value other
 
 rec {
+  eq_cons : Value -> Value -> Bool
+  let eq_cons xs ys =
+    let mut a = xs
+    let mut b = ys
+    let mut res = true
+    loop {
+      match (a, b) with
+      | (VNil, VNil) -> break
+      | (VCons xh xt, VCons yh yt) ->
+        if eq_value xh yh then
+          a = xt
+          b = yt
+        else
+          res = false
+          break
+      | _ ->
+        res = false
+        break
+    }
+    res
+
   eq_value : Value -> Value -> Bool
   let eq_value = fun
     | VNil, VNil -> true
     | VInt x, VInt y -> x == y
+    | VBigInt x, VBigInt y -> x == y
+    | VInt x, VBigInt y -> into x == y
+    | VBigInt x, VInt y -> x == into y
     | VFloat x, VFloat y -> x == y
     | VBool x, VBool y -> x == y
     | VString x, VString y -> x == y
     | VSymbol x, VSymbol y -> x == y
-    | VList xs, VList ys -> eq_list xs ys
+    | VCons xh xt, VCons yh yt -> eq_cons (VCons xh xt) (VCons yh yt)
     | VSpecial x, VSpecial y -> x == y
     | VOp x, VOp y -> x == y
     | VPred x, VPred y -> x == y
-    | _, _ -> false
-
-  eq_list : List Value -> List Value -> Bool
-  let eq_list = fun
-    | [], [] -> true
-    | [x, ...xrest], [y, ...yrest] -> eq_value x y && eq_list xrest yrest
     | _, _ -> false
 }

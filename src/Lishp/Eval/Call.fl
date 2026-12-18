@@ -1,0 +1,298 @@
+/// Multi-argument, variadic, and dambda call evaluators shared by compiled
+/// and raw evaluation paths.
+module Lishp.Eval.Call exposing (..)
+
+import Lishp.Eval.Bind exposing (..)
+import Lishp.Eval.Types exposing (..)
+import Lishp.Value exposing (..)
+
+eval_expr_list5_tail : (EvalFn, Store, EnvRef, Value, List Value, List Expr) -> XStep
+let eval_expr_list5_tail (ev, store, env, fn_val, prefix, tail) =
+  match (prefix, tail) with
+  | ([v0, v1], [a2, a3, a4]) ->
+    match ev (store, env, a2) with
+    | POk v2 e3 s3 ->
+      match ev (s3, e3, a3) with
+      | POk v3 e4 s4 ->
+        match ev (s4, e4, a4) with
+        | POk v4 e5 s5 -> apply_evaluated s5 e5 fn_val [v0, v1, v2, v3, v4]
+        | PErr m s5 -> XRes (PErr m s5)
+        | PSuspend io s5 k ->
+          let cr = CRCallVals { fn_val = fn_val; done = [v0, v1, v2, v3]; rem = [] }
+          XRes (PSuspend io s5 (append_cont k (KCall cr e4 KDone)))
+      | PErr m s4 -> XRes (PErr m s4)
+      | PSuspend io s4 k ->
+        let cr = CRCallVals { fn_val = fn_val; done = [v0, v1, v2]; rem = [a4] }
+        XRes (PSuspend io s4 (append_cont k (KCall cr e3 KDone)))
+    | PErr m s3 -> XRes (PErr m s3)
+    | PSuspend io s3 k ->
+      let cr = CRCallVals { fn_val = fn_val; done = [v0, v1]; rem = [a3, a4] }
+      XRes (PSuspend io s3 (append_cont k (KCall cr env KDone)))
+  | _ -> eval_expr_list_loop (ev, store, env, fn_val, tail)
+
+eval_expr_list5 : (EvalFn, Store, EnvRef, Value, List Expr) -> XStep
+let eval_expr_list5 (ev, store, env, fn_val, args) =
+  match args with
+  | [a0, a1, a2, a3, a4] ->
+    match ev (store, env, a0) with
+    | POk v0 e1 s1 ->
+      match ev (s1, e1, a1) with
+      | POk v1 e2 s2 -> eval_expr_list5_tail (ev, s2, e2, fn_val, [v0, v1], [a2, a3, a4])
+      | PErr m s2 -> XRes (PErr m s2)
+      | PSuspend io s2 k ->
+        let cr = CRCallVals { fn_val = fn_val; done = [v0]; rem = [a2, a3, a4] }
+        XRes (PSuspend io s2 (append_cont k (KCall cr e1 KDone)))
+    | PErr m s1 -> XRes (PErr m s1)
+    | PSuspend io s1 k ->
+      let cr = CRCallVals { fn_val = fn_val; done = []; rem = [a1, a2, a3, a4] }
+      XRes (PSuspend io s1 (append_cont k (KCall cr env KDone)))
+  | _ -> eval_expr_list_loop (ev, store, env, fn_val, args)
+
+/// Evaluates arguments of a 0-arity variadic lambda directly into a cons list.
+eval_var0_exprs : (EvalFn, Store, EnvRef, Fn, List Expr) -> XStep
+let eval_var0_exprs (ev, store, env, fn, args) =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  let mut st = store
+  let mut cur_env = env
+  let mut rem = args
+  let mut acc = VNil
+  let mut out = XRes (POk VNil env store)
+  loop {
+    match rem with
+    | [] ->
+      out = XTail (F1 fn.slots (reverse_cons acc) cap) fn.code st true
+      break
+    | [a, ...rest] ->
+      match ev (st, cur_env, a) with
+      | POk v e1 st1 ->
+        acc = VCons v acc
+        cur_env = e1
+        st = st1
+        rem = rest
+      | PErr m st1 ->
+        out = XRes (PErr m st1)
+        break
+      | PSuspend io st1 k ->
+        let cr =
+          CRCallVals { fn_val = VLambda fn; done = cons_to_val_list (reverse_cons acc); rem = rest }
+        out = XRes (PSuspend io st1 (append_cont k (KCall cr cur_env KDone)))
+        break
+  }
+  out
+
+eval_expr_list_loop : (EvalFn, Store, EnvRef, Value, List Expr) -> XStep
+let eval_expr_list_loop (ev, store, env, fn_val, args) =
+  let mut st = store
+  let mut cur_env = env
+  let mut rem = args
+  let mut acc = VNil
+  let mut out = XRes (POk VNil env store)
+  loop {
+    match rem with
+    | [] ->
+      out = apply_evaluated st cur_env fn_val (rev_cons_to_list acc)
+      break
+    | [a, ...rest] ->
+      match ev (st, cur_env, a) with
+      | POk v e1 st1 ->
+        acc = VCons v acc
+        cur_env = e1
+        st = st1
+        rem = rest
+      | PErr m st1 ->
+        out = XRes (PErr m st1)
+        break
+      | PSuspend io st1 k ->
+        let cr = CRCallVals { fn_val = fn_val; done = rev_cons_to_list acc; rem = rest }
+        out = XRes (PSuspend io st1 (append_cont k (KCall cr cur_env KDone)))
+        break
+  }
+  out
+
+eval_expr_list : (EvalFn, Store, EnvRef, Value, List Expr) -> XStep
+let eval_expr_list (ev, store, env, fn_val, args) =
+  match fn_val with
+  | VLambda fn when not fn.mutable && fn.arity == 0 && is_variadic fn.rest ->
+    eval_var0_exprs (ev, store, env, fn, args)
+  | _ ->
+    match args with
+    | [_, _, _, _, _] -> eval_expr_list5 (ev, store, env, fn_val, args)
+    | _ -> eval_expr_list_loop (ev, store, env, fn_val, args)
+
+eval_g1_var0 : (EvalFn, Store, EnvRef, Fn, Expr) -> XStep
+let eval_g1_var0 (ev, store, env, fn, a1) =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  match ev (store, env, a1) with
+  | POk v1 _ st1 -> XTail (F1 fn.slots (VCons v1 VNil) cap) fn.code st1 true
+  | PErr m st1 -> XRes (PErr m st1)
+  | PSuspend io st1 k ->
+    let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [] }
+    XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+eval_g2_var0 : (EvalFn, Store, EnvRef, Fn, Expr, Expr) -> XStep
+let eval_g2_var0 (ev, store, env, fn, a1, a2) =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  match ev (store, env, a1) with
+  | POk v1 env1 st1 ->
+    match ev (st1, env1, a2) with
+    | POk v2 _ st2 -> XTail (F1 fn.slots (VCons v1 (VCons v2 VNil)) cap) fn.code st2 true
+    | PErr m st2 -> XRes (PErr m st2)
+    | PSuspend io st2 k ->
+      let cr = CRCallVals { fn_val = VLambda fn; done = [v1]; rem = [] }
+      XRes (PSuspend io st2 (append_cont k (KCall cr env1 KDone)))
+  | PErr m st1 -> XRes (PErr m st1)
+  | PSuspend io st1 k ->
+    let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [a2] }
+    XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+eval_g2_var1 : (EvalFn, Store, EnvRef, Fn, Expr, Expr) -> XStep
+let eval_g2_var1 (ev, store, env, fn, a1, a2) =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  match ev (store, env, a1) with
+  | POk v1 env1 st1 ->
+    match ev (st1, env1, a2) with
+    | POk v2 _ st2 -> XTail (F2 fn.slots v1 (VCons v2 VNil) cap) fn.code st2 true
+    | PErr m st2 -> XRes (PErr m st2)
+    | PSuspend io st2 k ->
+      let cr = CRCallVals { fn_val = VLambda fn; done = [v1]; rem = [] }
+      XRes (PSuspend io st2 (append_cont k (KCall cr env1 KDone)))
+  | PErr m st1 -> XRes (PErr m st1)
+  | PSuspend io st1 k ->
+    let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [a2] }
+    XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+eval_g3_var0 : (EvalFn, Store, EnvRef, Fn, Expr, Expr, Expr) -> XStep
+let eval_g3_var0 (ev, store, env, fn, a1, a2, a3) =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  match ev (store, env, a1) with
+  | POk v1 env1 st1 ->
+    match ev (st1, env1, a2) with
+    | POk v2 env2 st2 ->
+      match ev (st2, env2, a3) with
+      | POk v3 _ st3 ->
+        XTail (F1 fn.slots (VCons v1 (VCons v2 (VCons v3 VNil))) cap) fn.code st3 true
+      | PErr m st3 -> XRes (PErr m st3)
+      | PSuspend io st3 k ->
+        let cr = CRCallVals { fn_val = VLambda fn; done = [v1, v2]; rem = [] }
+        XRes (PSuspend io st3 (append_cont k (KCall cr env2 KDone)))
+    | PErr m st2 -> XRes (PErr m st2)
+    | PSuspend io st2 k ->
+      let cr = CRCallVals { fn_val = VLambda fn; done = [v1]; rem = [a3] }
+      XRes (PSuspend io st2 (append_cont k (KCall cr env1 KDone)))
+  | PErr m st1 -> XRes (PErr m st1)
+  | PSuspend io st1 k ->
+    let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [a2, a3] }
+    XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+eval_g3_var1 : (EvalFn, Store, EnvRef, Fn, Expr, Expr, Expr) -> XStep
+let eval_g3_var1 (ev, store, env, fn, a1, a2, a3) =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  match ev (store, env, a1) with
+  | POk v1 env1 st1 ->
+    match ev (st1, env1, a2) with
+    | POk v2 env2 st2 ->
+      match ev (st2, env2, a3) with
+      | POk v3 _ st3 -> XTail (F2 fn.slots v1 (VCons v2 (VCons v3 VNil)) cap) fn.code st3 true
+      | PErr m st3 -> XRes (PErr m st3)
+      | PSuspend io st3 k ->
+        let cr = CRCallVals { fn_val = VLambda fn; done = [v1, v2]; rem = [] }
+        XRes (PSuspend io st3 (append_cont k (KCall cr env2 KDone)))
+    | PErr m st2 -> XRes (PErr m st2)
+    | PSuspend io st2 k ->
+      let cr = CRCallVals { fn_val = VLambda fn; done = [v1]; rem = [a3] }
+      XRes (PSuspend io st2 (append_cont k (KCall cr env1 KDone)))
+  | PErr m st1 -> XRes (PErr m st1)
+  | PSuspend io st1 k ->
+    let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [a2, a3] }
+    XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+eval_dambda1_fast : (EvalFn, Store, EnvRef, Fn, Expr) -> XStep
+let eval_dambda1_fast (ev, store, env, fn, a1) =
+  if not fn.mutable && fn.arity == 1 && not (is_variadic fn.rest) then
+    match ev (store, env, a1) with
+    | POk v1 env1 st1 -> XTail (F1 fn.slots v1 env1) fn.code st1 true
+    | PErr m st1 -> XRes (PErr m st1)
+    | PSuspend io st1 k ->
+      let cr = CRCallVals { fn_val = VDambda fn; done = []; rem = [] }
+      XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+  else
+    eval_expr_list (ev, store, env, VDambda fn, [a1])
+
+eval_g1_fixed_with : (EvalFn, Store, EnvRef, Fn, Expr) -> XStep
+let eval_g1_fixed_with (ev, store, env, fn, a1) =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  match ev (store, env, a1) with
+  | POk v1 _ st1 -> XTail (F1 fn.slots v1 cap) fn.code st1 true
+  | PErr m st1 -> XRes (PErr m st1)
+  | PSuspend io st1 k ->
+    let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [] }
+    XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+eval_g2_fixed_with : (EvalFn, Store, EnvRef, Fn, Expr, Expr) -> XStep
+let eval_g2_fixed_with (ev, store, env, fn, a1, a2) =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  match ev (store, env, a1) with
+  | POk v1 env1 st1 ->
+    match ev (st1, env1, a2) with
+    | POk v2 _ st2 -> XTail (F2 fn.slots v1 v2 cap) fn.code st2 true
+    | PErr m st2 -> XRes (PErr m st2)
+    | PSuspend io st2 k ->
+      let cr = CRCallVals { fn_val = VLambda fn; done = [v1]; rem = [] }
+      XRes (PSuspend io st2 (append_cont k (KCall cr env1 KDone)))
+  | PErr m st1 -> XRes (PErr m st1)
+  | PSuspend io st1 k ->
+    let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [a2] }
+    XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+eval_g3_fixed_with : (EvalFn, Store, EnvRef, Fn, Expr, Expr, Expr) -> XStep
+let eval_g3_fixed_with (ev, store, env, fn, a1, a2, a3) =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  match ev (store, env, a1) with
+  | POk v1 env1 st1 ->
+    match ev (st1, env1, a2) with
+    | POk v2 env2 st2 ->
+      match ev (st2, env2, a3) with
+      | POk v3 _ st3 -> XTail (F3 fn.slots v1 v2 v3 cap) fn.code st3 true
+      | PErr m st3 -> XRes (PErr m st3)
+      | PSuspend io st3 k ->
+        let cr = CRCallVals { fn_val = VLambda fn; done = [v1, v2]; rem = [] }
+        XRes (PSuspend io st3 (append_cont k (KCall cr env2 KDone)))
+    | PErr m st2 -> XRes (PErr m st2)
+    | PSuspend io st2 k ->
+      let cr = CRCallVals { fn_val = VLambda fn; done = [v1]; rem = [a3] }
+      XRes (PSuspend io st2 (append_cont k (KCall cr env1 KDone)))
+  | PErr m st1 -> XRes (PErr m st1)
+  | PSuspend io st1 k ->
+    let cr = CRCallVals { fn_val = VLambda fn; done = []; rem = [a2, a3] }
+    XRes (PSuspend io st1 (append_cont k (KCall cr env KDone)))
+
+eval_fn1_with : (EvalFn, Store, EnvRef, Fn, Expr) -> XStep
+let eval_fn1_with (ev, store, env, fn, a1) =
+  if not fn.mutable && fn.arity == 1 && not (is_variadic fn.rest) then
+    eval_g1_fixed_with (ev, store, env, fn, a1)
+  else if not fn.mutable && fn.arity == 0 && is_variadic fn.rest then
+    eval_g1_var0 (ev, store, env, fn, a1)
+  else
+    eval_expr_list (ev, store, env, VLambda fn, [a1])
+
+eval_fn2_with : (EvalFn, Store, EnvRef, Fn, Expr, Expr) -> XStep
+let eval_fn2_with (ev, store, env, fn, a1, a2) =
+  if not fn.mutable && fn.arity == 2 && not (is_variadic fn.rest) then
+    eval_g2_fixed_with (ev, store, env, fn, a1, a2)
+  else if not fn.mutable && fn.arity == 0 && is_variadic fn.rest then
+    eval_g2_var0 (ev, store, env, fn, a1, a2)
+  else if not fn.mutable && fn.arity == 1 && is_variadic fn.rest then
+    eval_g2_var1 (ev, store, env, fn, a1, a2)
+  else
+    eval_expr_list (ev, store, env, VLambda fn, [a1, a2])
+
+eval_fn3_with : (EvalFn, Store, EnvRef, Fn, Expr, Expr, Expr) -> XStep
+let eval_fn3_with (ev, store, env, fn, a1, a2, a3) =
+  if not fn.mutable && fn.arity == 3 && not (is_variadic fn.rest) then
+    eval_g3_fixed_with (ev, store, env, fn, a1, a2, a3)
+  else if not fn.mutable && fn.arity == 0 && is_variadic fn.rest then
+    eval_g3_var0 (ev, store, env, fn, a1, a2, a3)
+  else if not fn.mutable && fn.arity == 1 && is_variadic fn.rest then
+    eval_g3_var1 (ev, store, env, fn, a1, a2, a3)
+  else
+    eval_expr_list (ev, store, env, VLambda fn, [a1, a2, a3])

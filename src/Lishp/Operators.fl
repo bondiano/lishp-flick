@@ -1,5 +1,6 @@
-/// The binary operators and predicates of Lishp.
-module Lishp.Operators exposing (binary_op, apply_pred)
+/// The binary operators and predicates of Lishp: unboxed `Int` fast paths with
+/// exact overflow promotion to arbitrary-precision `BigInt`.
+module Lishp.Operators exposing (binary_op, apply_pred, add_ints, sub_ints, mul_ints)
 
 import BigInt
 import Lishp.Value exposing (..)
@@ -16,67 +17,177 @@ let pred_error pred left right =
     (EvalError
       "invalid binary predicate \{pred_name pred}: cannot apply to types (\{type_name left}, \{type_name right})")
 
+as_bigint : Value -> Option BigInt
+let as_bigint = fun
+  | VInt n -> Some (into n)
+  | VBigInt n -> Some n
+  | _ -> None
+
+big_value : BigInt -> Value
+let big_value n =
+  if n >= -2147483648n && n <= 2147483647n then
+    match Int.parse (BigInt.to_string n) with
+    | Some i -> VInt i
+    | None -> VBigInt n
+  else
+    VBigInt n
+
+/// Exact 32-bit `Int` addition with automatic overflow promotion to `VBigInt`.
+add_ints : Int -> Int -> Value
+let add_ints x y =
+  let r = x + y
+  if (x > 0 && y > 0 && r < 0) || (x < 0 && y < 0 && r >= 0) then
+    VBigInt (into x + into y)
+  else
+    VInt r
+
+/// Exact 32-bit `Int` subtraction with automatic overflow promotion to `VBigInt`.
+sub_ints : Int -> Int -> Value
+let sub_ints x y =
+  let r = x - y
+  if (x >= 0 && y < 0 && r < 0) || (x < 0 && y > 0 && r >= 0) then
+    VBigInt (into x - into y)
+  else
+    VInt r
+
+/// Exact 32-bit `Int` multiplication with automatic overflow promotion to `VBigInt`.
+mul_ints : Int -> Int -> Value
+let mul_ints x y =
+  if x >= -46340 && x <= 46340 && y >= -46340 && y <= 46340 then
+    VInt (x * y)
+  else
+    let f = Int.to_float x * Int.to_float y
+    if f >= -2147483648.0 && f <= 2147483647.0 then VInt (x * y) else VBigInt (into x * into y)
+
+div_ints : Int -> Int -> Result EvalError Value
+let div_ints x y =
+  if y == 0 then
+    Err (EvalError "division by zero")
+  else if x == -2147483648 && y == -1 then
+    Ok (VBigInt 2147483648n)
+  else if x % y == 0 then
+    Ok (VInt (x / y))
+  else
+    Ok (VFloat (Int.to_float x / Int.to_float y))
+
+div_bigint : BigInt -> BigInt -> Result EvalError Value
+let div_bigint x y =
+  if y == 0n then
+    Err (EvalError "division by zero")
+  else if x % y == 0n then
+    Ok (big_value (x / y))
+  else
+    Ok (VFloat (BigInt.to_number x / BigInt.to_number y))
+
+divide_values : Op -> Value -> Value -> Result EvalError Value
+let divide_values op left right =
+  match (left, right) with
+  | (VInt x, VInt y) -> div_ints x y
+  | (VFloat x, VFloat y) ->
+    if y == 0.0 then Err (EvalError "division by zero") else Ok (VFloat (x / y))
+  | (VInt x, VFloat y) ->
+    if y == 0.0 then Err (EvalError "division by zero") else Ok (VFloat (Int.to_float x / y))
+  | (VFloat x, VInt y) ->
+    if y == 0 then Err (EvalError "division by zero") else Ok (VFloat (x / Int.to_float y))
+  | _ -> divide_slow op left right
+
+divide_slow : Op -> Value -> Value -> Result EvalError Value
+let divide_slow op left right =
+  match (as_bigint left, as_bigint right) with
+  | (Some x, Some y) -> div_bigint x y
+  | (Some x, None) ->
+    match right with
+    | VFloat y ->
+      if y == 0.0 then Err (EvalError "division by zero") else Ok (VFloat (BigInt.to_number x / y))
+    | _ -> op_error op left right
+  | (None, Some y) ->
+    match left with
+    | VFloat x ->
+      if y == 0n then Err (EvalError "division by zero") else Ok (VFloat (x / BigInt.to_number y))
+    | _ -> op_error op left right
+  | _ -> op_error op left right
+
+modulo_values : Op -> Value -> Value -> Result EvalError Value
+let modulo_values op left right =
+  match (left, right) with
+  | (VInt x, VInt y) ->
+    if y == 0 then
+      Err (EvalError "division by zero")
+    else if x == -2147483648 && y == -1 then
+      Ok (VInt 0)
+    else
+      Ok (VInt (x % y))
+  | _ ->
+    match (as_bigint left, as_bigint right) with
+    | (Some x, Some y) ->
+      if y == 0n then Err (EvalError "division by zero") else Ok (big_value (x % y))
+    | _ -> op_error op left right
+
+arith_slow : Op -> Value -> Value -> Result EvalError Value
+let arith_slow op left right =
+  match (as_bigint left, as_bigint right) with
+  | (Some x, Some y) ->
+    match op with
+    | OAdd -> Ok (big_value (x + y))
+    | OSub -> Ok (big_value (x - y))
+    | OMul -> Ok (big_value (x * y))
+    | _ -> op_error op left right
+  | _ -> op_error op left right
+
+add_values : Value -> Value -> Result EvalError Value
+let add_values left right =
+  match (left, right) with
+  | (VInt x, VInt y) -> Ok (add_ints x y)
+  | (VFloat x, VFloat y) -> Ok (VFloat (x + y))
+  | _ -> arith_slow OAdd left right
+
+sub_values : Value -> Value -> Result EvalError Value
+let sub_values left right =
+  match (left, right) with
+  | (VInt x, VInt y) -> Ok (sub_ints x y)
+  | (VFloat x, VFloat y) -> Ok (VFloat (x - y))
+  | _ -> arith_slow OSub left right
+
+mul_values : Value -> Value -> Result EvalError Value
+let mul_values left right =
+  match (left, right) with
+  | (VInt x, VInt y) -> Ok (mul_ints x y)
+  | (VFloat x, VFloat y) -> Ok (VFloat (x * y))
+  | _ -> arith_slow OMul left right
+
 binary_op : Op -> Value -> Value -> Result EvalError Value
 let binary_op op left right =
   match op with
-  | OAdd -> add_values op left right
-  | OSub -> sub_values op left right
-  | OMul -> mul_values op left right
+  | OAdd -> add_values left right
+  | OSub -> sub_values left right
+  | OMul -> mul_values left right
   | ODiv -> divide_values op left right
   | OMod -> modulo_values op left right
-  | OConcat -> Ok (VString "\{repr left}\{repr right}")
+  | OConcat -> Ok (VString (repr left ++ repr right))
 
-add_values : Op -> Value -> Value -> Result EvalError Value
-let add_values op = fun
-  | VInt x, VInt y -> Ok (VInt (x + y))
-  | VFloat x, VFloat y -> Ok (VFloat (x + y))
-  | left, right -> op_error op left right
+apply_lt : Pred -> Value -> Value -> Result EvalError Value
+let apply_lt pred left right =
+  match (left, right) with
+  | (VInt x, VInt y) -> Ok (v_bool (x < y))
+  | (VFloat x, VFloat y) -> Ok (v_bool (x < y))
+  | _ ->
+    match (as_bigint left, as_bigint right) with
+    | (Some x, Some y) -> Ok (v_bool (x < y))
+    | _ -> pred_error pred left right
 
-sub_values : Op -> Value -> Value -> Result EvalError Value
-let sub_values op = fun
-  | VInt x, VInt y -> Ok (VInt (x - y))
-  | VFloat x, VFloat y -> Ok (VFloat (x - y))
-  | left, right -> op_error op left right
-
-mul_values : Op -> Value -> Value -> Result EvalError Value
-let mul_values op = fun
-  | VInt x, VInt y -> Ok (VInt (x * y))
-  | VFloat x, VFloat y -> Ok (VFloat (x * y))
-  | left, right -> op_error op left right
-
-divide_values : Op -> Value -> Value -> Result EvalError Value
-let divide_values op = fun
-  | VInt x, VInt y ->
-    if y == 0n then
-      Err (EvalError "division by zero")
-    else if x % y == 0n then
-      Ok (VInt (x / y))
-    else
-      Ok (VFloat (BigInt.to_number x / BigInt.to_number y))
-  | VFloat x, VFloat y ->
-    if y == 0.0 then Err (EvalError "division by zero") else Ok (VFloat (x / y))
-  | VInt x, VFloat y ->
-    if y == 0.0 then Err (EvalError "division by zero") else Ok (VFloat (BigInt.to_number x / y))
-  | VFloat x, VInt y ->
-    if y == 0n then Err (EvalError "division by zero") else Ok (VFloat (x / BigInt.to_number y))
-  | left, right -> op_error op left right
-
-modulo_values : Op -> Value -> Value -> Result EvalError Value
-let modulo_values op = fun
-  | VInt x, VInt y -> if y == 0n then Err (EvalError "division by zero") else Ok (VInt (x % y))
-  | left, right -> op_error op left right
+apply_gt : Pred -> Value -> Value -> Result EvalError Value
+let apply_gt pred left right =
+  match (left, right) with
+  | (VInt x, VInt y) -> Ok (v_bool (x > y))
+  | (VFloat x, VFloat y) -> Ok (v_bool (x > y))
+  | _ ->
+    match (as_bigint left, as_bigint right) with
+    | (Some x, Some y) -> Ok (v_bool (x > y))
+    | _ -> pred_error pred left right
 
 apply_pred : Pred -> Value -> Value -> Result EvalError Value
 let apply_pred pred left right =
   match pred with
-  | PEq -> Ok (VBool (eq_value left right))
-  | PLt ->
-    match (left, right) with
-    | (VInt x, VInt y) -> Ok (VBool (x < y))
-    | (VFloat x, VFloat y) -> Ok (VBool (x < y))
-    | _ -> pred_error pred left right
-  | PGt ->
-    match (left, right) with
-    | (VInt x, VInt y) -> Ok (VBool (x > y))
-    | (VFloat x, VFloat y) -> Ok (VBool (x > y))
-    | _ -> pred_error pred left right
+  | PEq -> Ok (v_bool (eq_value left right))
+  | PLt -> apply_lt pred left right
+  | PGt -> apply_gt pred left right

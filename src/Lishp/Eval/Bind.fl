@@ -1,0 +1,321 @@
+/// Function frame binding, currying, variadic packing, and macro environment
+/// preparation / cache-safety checks.
+module Lishp.Eval.Bind exposing (..)
+
+import Lishp.Compile exposing (cenv_binds)
+import Lishp.Eval.Types exposing (..)
+import Lishp.Parameters exposing (all_param_names)
+import Lishp.Value exposing (..)
+import Lishp.Value.Env exposing (..)
+
+make_cell_frame : Store -> EnvRef -> (EnvRef, Store)
+let make_cell_frame store parent =
+  let (id, st) = store_alloc_cell store empty_frame
+  (ECell id parent, st)
+
+macro_bind_cell : Store -> Int -> Fn -> Value -> (MacroUndo, Store)
+let macro_bind_cell store cid fn args =
+  let base = if cid == 0 then store.root else store_get_cell store cid
+  let mut frame = base
+  let mut saved = SCellEnd
+  let mut ps = fn.params
+  let mut rem = args
+  loop {
+    match (ps, rem) with
+    | (PCons name prest, VCons arg arest) ->
+      saved = SCellEntry name (frame_get name frame) saved
+      frame = frame_insert name arg frame
+      ps = prest
+      rem = arest
+    | _ -> break
+  }
+  match fn.rest with
+  | RSome rname ->
+    saved = SCellEntry rname (frame_get rname frame) saved
+    frame = frame_insert rname rem frame
+  | RNone -> ()
+  let st2 = if cid == 0 then store_set_root store frame else store_set_cell store cid frame
+  (UCell cid saved, st2)
+
+macro_bind_frame : EnvRef -> Fn -> Value -> (EnvRef, MacroUndo)
+let macro_bind_frame env fn args =
+  let mut bs = BEnd
+  let mut ps = fn.params
+  let mut rem = args
+  loop {
+    match (ps, rem) with
+    | (PCons name prest, VCons arg arest) ->
+      bs = BEntry name arg bs
+      ps = prest
+      rem = arest
+    | _ -> break
+  }
+  match fn.rest with
+  | RSome rname -> bs = BEntry rname rem bs
+  | RNone -> ()
+  (EMacro bs env, UFrame)
+
+macro_bind_pure_many : EnvRef -> Fn -> Value -> EnvRef
+let macro_bind_pure_many env fn args =
+  let mut rem = args
+  let mut i = 0
+  let mut rev = []
+  loop {
+    if i >= fn.arity then break
+    match rem with
+    | VCons a more ->
+      rev = [a] ++ rev
+      rem = more
+      i = i + 1
+    | _ -> break
+  }
+  let vals =
+    match fn.rest with
+    | RSome _ -> List.reverse ([rem] ++ rev)
+    | RNone -> List.reverse rev
+  FMany fn.slots vals env
+
+/// Binds arguments of a pure macro in a single immutable positional frame.
+macro_bind_pure : EnvRef -> Fn -> Value -> EnvRef
+let macro_bind_pure env fn args =
+  match (fn.arity, fn.rest, args) with
+  | (0, RNone, _) -> env
+  | (0, RSome _, _) -> F1 fn.slots args env
+  | (1, RNone, VCons a1 VNil) -> F1 fn.slots a1 env
+  | (1, RSome _, VCons a1 rest) -> F2 fn.slots a1 rest env
+  | (2, RNone, VCons a1 (VCons a2 VNil)) -> F2 fn.slots a1 a2 env
+  | (2, RSome _, VCons a1 (VCons a2 rest)) -> F3 fn.slots a1 a2 rest env
+  | (3, RNone, VCons a1 (VCons a2 (VCons a3 VNil))) -> F3 fn.slots a1 a2 a3 env
+  | _ -> macro_bind_pure_many env fn args
+
+check_macro_arity : Fn -> Value -> Store -> Option PureRes
+let check_macro_arity fn args store =
+  let given = cons_length args
+  let bad =
+    given < fn.arity
+      || match fn.rest with
+      | RNone -> given != fn.arity
+      | RSome _ -> false
+  if bad then
+    Some
+      (PErr
+        "wrong number of arguments for macro: expected \{show fn.arity}, got \{show given}"
+        store)
+  else
+    None
+
+prepare_macro : Store -> EnvRef -> Fn -> Value -> (EnvRef, MacroUndo, Store)
+let prepare_macro store env fn args =
+  match env with
+  | ERoot ->
+    let (undo, st2) = macro_bind_cell store 0 fn args
+    (ERoot, undo, st2)
+  | ECell cid _ ->
+    let (undo, st2) = macro_bind_cell store cid fn args
+    (env, undo, st2)
+  | _ ->
+    let (menv, undo) = macro_bind_frame env fn args
+    (menv, undo, store)
+
+root_val_cacheable : Value -> Bool
+let root_val_cacheable = fun
+  | VLambda h -> not h.mutable && is_root_env h.env
+  | VDambda _ | VMacro _ -> false
+  | _ -> true
+
+/// Checks that every free symbol of a pure macro resolves directly to a
+/// non-dynamic root binding and is not shadowed by the call site's lexical scope.
+macro_free_safe : FrameMap -> CEnv -> ParamList -> Bool
+let macro_free_safe root cenv free =
+  let mut cur = free
+  let mut ok = true
+  loop {
+    match cur with
+    | PNil -> break
+    | PCons sym rest ->
+      if cenv_binds cenv sym then
+        ok = false
+        break
+      match frame_get sym root with
+      | Some v when root_val_cacheable v -> cur = rest
+      | _ ->
+        ok = false
+        break
+  }
+  ok
+
+list_to_cons : List Value -> Value
+let list_to_cons vals =
+  let mut i = List.length vals - 1
+  let mut acc = VNil
+  loop {
+    if i < 0 then break
+    acc = VCons (default_val (List.get i vals)) acc
+    i = i - 1
+  }
+  acc
+
+cons_to_val_list : Value -> List Value
+let cons_to_val_list vals =
+  let mut cur = vals
+  let mut rev = []
+  loop {
+    match cur with
+    | VCons h t ->
+      rev = [h] ++ rev
+      cur = t
+    | _ -> break
+  }
+  List.reverse rev
+
+raw_args_to_exprs : Value -> List Expr
+let raw_args_to_exprs args =
+  let mut cur = args
+  let mut rev = []
+  loop {
+    match cur with
+    | VCons h t ->
+      rev = [XRaw h] ++ rev
+      cur = t
+    | _ -> break
+  }
+  List.reverse rev
+
+/// Converts a reversed cons accumulator of values into a forward `List Value`
+/// without allocating a `Seq` iterator for common small arities (0..4).
+rev_cons_to_list : Value -> List Value
+let rev_cons_to_list = fun
+  | VNil -> []
+  | VCons a VNil -> [a]
+  | VCons b (VCons a VNil) -> [a, b]
+  | VCons c (VCons b (VCons a VNil)) -> [a, b, c]
+  | VCons d (VCons c (VCons b (VCons a VNil))) -> [a, b, c, d]
+  | other -> cons_to_val_list (reverse_cons other)
+
+bind_evaluated_fn : Store -> EnvRef -> Fn -> List Value -> XStep
+let bind_evaluated_fn store caller fn vals =
+  let Some cap = fn.env else XRes (PErr "a lambda has no environment" store)
+  let n = List.length vals
+  if not fn.mutable then
+    let ctx = { caller = caller; target = cap; fn = fn }
+    match fn.rest with
+    | RNone ->
+      if n == fn.arity then
+        bind_fixed_vals store fn cap vals
+      else if n < fn.arity then
+        partial_from_vals store ctx vals
+      else
+        XRes (PErr "too many arguments: \{show (n - fn.arity)} extra" store)
+    | RSome _ -> bind_variadic_vals store ctx vals
+  else
+    let (cell_env, st1) = make_cell_frame store cap
+    bind_mutable_vals st1 { caller = caller; target = cell_env; fn = fn } vals
+
+bind_fixed_vals : Store -> Fn -> EnvRef -> List Value -> XStep
+let bind_fixed_vals store fn cap vals =
+  let frame =
+    match vals with
+    | [] -> cap
+    | [v0] -> F1 fn.slots v0 cap
+    | [v0, v1] -> F2 fn.slots v0 v1 cap
+    | [v0, v1, v2] -> F3 fn.slots v0 v1 v2 cap
+    | _ -> FMany fn.slots vals cap
+  XTail frame fn.code store true
+
+partial_from_vals : Store -> CallCtx -> List Value -> XStep
+let partial_from_vals store ctx vals =
+  let mut target = ctx.target
+  let mut ps = ctx.fn.params
+  let mut i = 0
+  let n = List.length vals
+  loop {
+    if i >= n then break
+    match ps with
+    | PCons p rest ->
+      let v = default_val (List.get i vals)
+      target = F1 (PCons p PNil) v target
+      ps = rest
+      i = i + 1
+    | PNil -> break
+  }
+  let partial = {
+    ...ctx.fn
+    params = ps
+    slots = all_param_names ps ctx.fn.rest
+    arity = ctx.fn.arity - n
+    env = Some target
+    code = XRaw ctx.fn.body
+  }
+  XRes (POk (VLambda partial) ctx.caller store)
+
+bind_variadic_vals : Store -> CallCtx -> List Value -> XStep
+let bind_variadic_vals store ctx vals =
+  let n = List.length vals
+  if n < ctx.fn.arity then
+    partial_from_vals store ctx vals
+  else
+    let rest_val = list_to_cons (List.drop ctx.fn.arity vals)
+    let frame =
+      match ctx.fn.arity with
+      | 0 -> F1 ctx.fn.slots rest_val ctx.target
+      | 1 -> F2 ctx.fn.slots (default_val (List.get 0 vals)) rest_val ctx.target
+      | 2 ->
+        let v0 = default_val (List.get 0 vals)
+        let v1 = default_val (List.get 1 vals)
+        F3 ctx.fn.slots v0 v1 rest_val ctx.target
+      | _ -> FMany ctx.fn.slots (List.take ctx.fn.arity vals ++ [rest_val]) ctx.target
+    XTail frame ctx.fn.code store true
+
+bind_mutable_vals : Store -> CallCtx -> List Value -> XStep
+let bind_mutable_vals store ctx vals =
+  let n = List.length vals
+  let mut st = store
+  let mut ps = ctx.fn.params
+  let mut i = 0
+  loop {
+    if i >= n then break
+    match ps with
+    | PCons p rest ->
+      let v = default_val (List.get i vals)
+      let (_, st2) = env_define_pure st ctx.target p v
+      st = st2
+      ps = rest
+      i = i + 1
+    | PNil -> break
+  }
+  if n < ctx.fn.arity then
+    let partial = {
+      ...ctx.fn
+      params = ps
+      slots = all_param_names ps ctx.fn.rest
+      arity = ctx.fn.arity - n
+      env = Some ctx.target
+      code = XRaw ctx.fn.body
+    }
+    XRes (POk (VLambda partial) ctx.caller st)
+  else
+    match ctx.fn.rest with
+    | RSome rname ->
+      let (_, st2) =
+        env_define_pure st ctx.target rname (list_to_cons (List.drop ctx.fn.arity vals))
+      XTail ctx.target ctx.fn.code st2 true
+    | RNone ->
+      if n > ctx.fn.arity then
+        XRes (PErr "too many arguments: \{show (n - ctx.fn.arity)} extra" st)
+      else
+        XTail ctx.target ctx.fn.code st true
+
+apply_evaluated : Store -> EnvRef -> Value -> List Value -> XStep
+let apply_evaluated store caller head vals =
+  match head with
+  | VLambda fn -> bind_evaluated_fn store caller fn vals
+  | VDambda fn -> bind_evaluated_fn store caller { ...fn; env = Some caller } vals
+  | VOp op ->
+    match vals with
+    | [av, bv] -> XRes (finish_op store caller op (av, bv))
+    | _ -> XRes (PErr "wrong number of arguments for \{op_name op}" store)
+  | VPred pred ->
+    match vals with
+    | [av, bv] -> XRes (finish_pred store caller pred (av, bv))
+    | _ -> XRes (PErr "wrong number of arguments for \{pred_name pred}" store)
+  | other -> XRes (PErr "cannot call \{show_value other} as a function" store)

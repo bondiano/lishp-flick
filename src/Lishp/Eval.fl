@@ -1,5 +1,5 @@
-/// Evaluates Lishp values: the environment, the special forms and macro
-/// expansion.
+/// Evaluates Lishp values: bridges the pure `CoreEval` engine to `EvalEffects`
+/// for I/O (`print`, `read`, `load`).
 module Lishp.Eval exposing (
   EvalServices,
   EvalEffects,
@@ -12,11 +12,13 @@ module Lishp.Eval exposing (
 import Fail
 import File
 import Host
-import Lishp.Operators exposing (apply_pred, binary_op)
-import Lishp.Parameters exposing (lambda_params)
-import Lishp.Parser exposing (parse_all, parse_one, show_error)
+import Lishp.Eval.Core exposing (eval_do_pure, eval_value_pure)
+import Lishp.Eval.Types exposing (IOOp(..), PureRes(..), unwind_cont)
+import Lishp.Parser exposing (parse_all_cons, parse_one, show_error)
+import Lishp.Eval.Resume exposing (resume_pure)
 import Lishp.Value exposing (..)
 import Platform
+import Ref
 import Terminal
 
 /// Services required by Lishp evaluation.
@@ -33,301 +35,68 @@ let read_file_option path =
   Some (File.read_text path) catch
   | File.ReadError _ -> None
 
-macro_lookup : Env -> Value ->{} Option Fn
-let macro_lookup env = fun
-  | VSymbol name ->
-    match env_get env name with
-    | Some (VMacro macro) -> Some macro
-    | _ -> None
-  | _ -> None
+read_one : Unit ->EvalEffects Value
+let read_one () =
+  let line =
+    Terminal.read_line () catch
+    | Terminal.QuitError -> ""
+  match parse_one line with
+  | Err failure -> fail (show_error failure)
+  | Ok None -> VNil
+  | Ok (Some value) -> value
 
-bind_closure : String -> Value ->{} Unit
-let bind_closure name = fun
-  | VLambda fn ->
-    match fn.env with
-    | Some closure_env -> env_define closure_env name (VLambda fn)
-    | None -> ()
-  | _ -> ()
+load_parsed : String ->EvalEffects Value
+let load_parsed path =
+  let Some text = read_file_option path else fail "failed to read file: \{path}"
+  match parse_all_cons text with
+  | Err failure -> fail (show_error failure)
+  | Ok forms -> forms
 
-save_bindings : Env -> List String ->{} List (String, Option Value)
-let save_bindings env names =
-  let mut saved = []
-  for name <- names do saved = [(name, env_get env name)] ++ saved
-  saved
+perform_io : IOOp ->EvalEffects Value
+let perform_io = fun
+  | IOPrint val ->
+    Platform.stdout_line (show_value val)
+    val
+  | IORead -> read_one ()
+  | IOLoad path -> load_parsed path
 
-bind_params : Env -> List String -> List Value ->{} Unit
-let rec bind_params env = fun
-  | [param, ...prest], [arg, ...arest] ->
-    env_define env param arg
-    bind_params env prest arest
-  | _, _ -> ()
+drive_pure : Ref EnvState -> EnvRef -> PureRes ->EvalEffects Value
+let drive_pure cell orig_env initial =
+  let mut res = initial
+  let mut out = VNil
+  loop {
+    match res with
+    | POk val env2 st2 ->
+      Ref.set cell { store = st2; env = env2 }
+      out = val
+      break
+    | PErr msg st2 ->
+      Ref.set cell { store = st2; env = orig_env }
+      fail msg
+    | PSuspend io st2 cont ->
+      let next_val =
+        try perform_io io with
+        | EvalError msg ->
+          Ref.set cell { store = unwind_cont cont st2; env = orig_env }
+          fail msg
+      res = resume_pure st2 cont next_val
+  }
+  out
 
-env_restore : Env -> List (String, Option Value) ->{} Unit
-let env_restore env saved =
-  for (name, old) <- saved do
-    match old with
-    | Some value -> env_define env name value
-    | None -> env_remove env name
+/// Evaluates a single Lishp expression in `env`.
+eval_expr : Env -> Value ->EvalEffects Value
+let eval_expr (Env cell) value =
+  let state = Ref.get cell
+  drive_pure cell state.env (eval_value_pure state.store state.env value)
 
-rec {
-  eval_expr : Env -> Value ->EvalEffects Value
-  let eval_expr env value =
-    match value with
-    | VSymbol name ->
-      let Some found = env_get env name else fail "undefined variable: \{name}"
-      found
-    | VList [] -> fail "cannot evaluate empty list"
-    | VList [head, ...tail] ->
-      match macro_lookup env head with
-      | Some macro -> eval_expr env (expand_call env macro tail)
-      | None -> eval_head env head tail
-    | _ -> value
-
-  eval_head : Env -> Value -> List Value ->EvalEffects Value
-  let eval_head env head args = call_head env (eval_expr env head) args
-
-  call_head : Env -> Value -> List Value ->EvalEffects Value
-  let call_head env head args =
-    match head with
-    | VOp op ->
-      let (av, bv) = eval_two (op_name op) env args
-      (binary_op op av bv)?
-    | VPred pred ->
-      let (av, bv) = eval_two (pred_name pred) env args
-      (apply_pred pred av bv)?
-    | VSpecial form -> special env form args
-    | VLambda fn ->
-      let Some closure_env = fn.env else fail "a lambda has no environment"
-      apply_fn env (env_new (Some closure_env)) fn args
-    | VDambda fn -> apply_fn env (env_new (Some env)) fn args
-    | other -> fail "cannot call \{show_value other} as a function"
-
-  eval_two : String -> Env -> List Value ->EvalEffects (Value, Value)
-  let eval_two name env args =
-    let [a, b] = args else fail "wrong number of arguments for \{name}"
-    let av = eval_expr env a
-    let bv = eval_expr env b
-    (av, bv)
-
-  eval_args : Env -> List Value ->EvalEffects List Value
-  let eval_args env args =
-    let mut values = []
-    for arg <- args do values = [eval_expr env arg] ++ values
-    List.reverse values
-
-  apply_fn : Env -> Env -> Fn -> List Value ->EvalEffects Value
-  let apply_fn caller env fn args =
-    match (args, fn.params) with
-    | ([], []) ->
-      match fn.rest with
-      | Some rest -> env_define env rest VNil
-      | None -> ()
-      eval_expr env fn.body
-    | ([], _) -> VLambda { ...fn; env = Some env }
-    | ([arg, ...more], [param, ...params]) ->
-      env_define env param (eval_expr caller arg)
-      apply_fn caller env { ...fn; params = params } more
-    | (_, []) ->
-      let Some rest = fn.rest else fail "too many arguments: \{show (List.length args)} extra"
-      env_define env rest (list_value (eval_args caller args))
-      eval_expr env fn.body
-
-  do_forms : Env -> List Value ->EvalEffects Value
-  let do_forms env = fun
-    | [] -> VNil
-    | [form] -> eval_expr env form
-    | [form, ...rest] ->
-      ignore (eval_expr env form)
-      do_forms env rest
-
-  special : Env -> Special -> List Value ->EvalEffects Value
-  let special env form args =
-    match form with
-    | SDef -> special_def env args
-    | SSet -> special_set env args
-    | SIf -> special_if env args
-    | SQuote -> special_quote args
-    | SEval -> special_eval env args
-    | SCar -> special_car env args
-    | SCdr -> special_cdr env args
-    | SCons -> special_cons env args
-    | SDo -> do_forms env args
-    | STypeOf -> special_typeof env args
-    | SRead -> special_read args
-    | SPrint -> special_print env args
-    | SSymbol -> special_symbol env args
-    | SLambda -> special_lambda env args
-    | SDambda -> special_dambda args
-    | SMacro -> special_macro args
-    | SLoad -> special_load env args
-    | SRaise -> special_raise env args
-    | SExpandMacro -> special_expand_macro env args
-
-  special_def : Env -> List Value ->EvalEffects Value
-  let special_def env args =
-    let [name_value, value_form] = args else fail "def expects a name and a value"
-    let VSymbol name = name_value else fail "def expects a symbol"
-    let value = eval_expr env value_form
-    env_define env name value
-    bind_closure name value
-    VNil
-
-  special_set : Env -> List Value ->EvalEffects Value
-  let special_set env args =
-    let [name_value, value_form] = args else fail "set! expects a name and a value"
-    let VSymbol name = name_value else fail "set! expects a symbol"
-    if not (env_contains env name) then fail "undefined variable: \{name}"
-    let value = eval_expr env value_form
-    env_set env name value
-    VNil
-
-  special_if : Env -> List Value ->EvalEffects Value
-  let special_if env = fun
-    | [condition, then_form] ->
-      if truthy (eval_expr env condition) then eval_expr env then_form else VNil
-    | [condition, then_form, else_form] ->
-      if truthy (eval_expr env condition) then eval_expr env then_form else eval_expr env else_form
-    | _ -> fail "if expects a condition, a then and an else"
-
-  special_quote : List Value ->{; EvalError} Value
-  let special_quote = fun
-    | [value] -> value
-    | _ -> fail "quote expects one expression"
-
-  special_eval : Env -> List Value ->EvalEffects Value
-  let special_eval env args =
-    let [form] = args else fail "eval expects one expression"
-    eval_expr env (eval_expr env form)
-
-  special_car : Env -> List Value ->EvalEffects Value
-  let special_car env args =
-    let [form] = args else fail "car expects one argument"
-    match eval_expr env form with
-    | VNil -> fail "cannot get car of nil"
-    | VList [head, ..._] -> head
-    | other -> other
-
-  special_cdr : Env -> List Value ->EvalEffects Value
-  let special_cdr env args =
-    let [form] = args else fail "cdr expects one argument"
-    match eval_expr env form with
-    | VNil -> fail "cannot get cdr of nil"
-    | VList [_, ...rest] -> list_value rest
-    | _ -> VNil
-
-  special_cons : Env -> List Value ->EvalEffects Value
-  let special_cons env args =
-    let [head_form, tail_form] = args else fail "cons expects two arguments"
-    let head = eval_expr env head_form
-    match eval_expr env tail_form with
-    | VNil -> VList [head]
-    | VList items -> VList ([head] ++ items)
-    | other -> fail "expected list, got: \{show_value other}"
-
-  special_typeof : Env -> List Value ->EvalEffects Value
-  let special_typeof env args =
-    let [form] = args else fail "typeof expects one argument"
-    VString (type_name (eval_expr env form))
-
-  special_read : List Value ->EvalEffects Value
-  let special_read _args =
-    let line =
-      Terminal.read_line () catch
-      | Terminal.QuitError -> ""
-    match parse_one line with
-    | Err failure -> fail (show_error failure)
-    | Ok None -> VNil
-    | Ok (Some value) -> value
-
-  special_print : Env -> List Value ->EvalEffects Value
-  let special_print env args =
-    let [form] = args else fail "print expects one argument"
-    let value = eval_expr env form
-    Platform.stdout_line (show_value value)
-    value
-
-  special_symbol : Env -> List Value ->EvalEffects Value
-  let special_symbol env args =
-    let [form] = args else fail "symbol expects one argument"
-    let VString text = eval_expr env form else fail "symbol expects a string"
-    VSymbol text
-
-  special_lambda : Env -> List Value ->EvalEffects Value
-  let special_lambda env args =
-    let [params_form, body] = args else fail "lambda expects arguments and a body"
-    let (params, rest) = (lambda_params params_form)?
-    VLambda { params = params; rest = rest; body = body; env = Some env }
-
-  special_dambda : List Value ->{; EvalError} Value
-  let special_dambda args =
-    let [params_form, body] = args else fail "dambda expects arguments and a body"
-    let (params, rest) = (lambda_params params_form)?
-    VDambda { params = params; rest = rest; body = body; env = None }
-
-  special_macro : List Value ->{; EvalError} Value
-  let special_macro args =
-    let [params_form, body] = args else fail "macro expects arguments and a body"
-    let (params, rest) = (lambda_params params_form)?
-    VMacro { params = params; rest = rest; body = body; env = None }
-
-  special_load : Env -> List Value ->EvalEffects Value
-  let special_load env args =
-    let [form] = args else fail "load expects one path"
-    let value = eval_expr env form
-    let VString path = value else fail "load expects a string path, got: \{show_value value}"
-    load_forms env path
-
-  load_forms : Env -> String ->EvalEffects Value
-  let load_forms env path =
-    let Some text = read_file_option path else fail "failed to read file: \{path}"
-    eval_source env text
-
-  special_raise : Env -> List Value ->EvalEffects Value
-  let special_raise env args =
-    let [form] = args else fail "raise expects one argument"
-    fail (show_value (eval_expr env form))
-
-  special_expand_macro : Env -> List Value ->EvalEffects Value
-  let special_expand_macro env args =
-    let [value] = args else fail "expand-macro expects one expression"
-    expand_loop env value
-
-  expand_call : Env -> Fn -> List Value ->EvalEffects Value
-  let expand_call env fn args =
-    let fixed = List.length fn.params
-    let given = List.length args
-    if given < fixed || (Option.is_none fn.rest && given != fixed) then
-      fail "wrong number of arguments for macro: expected \{show fixed}, got \{show given}"
-    let names =
-      match fn.rest with
-      | Some rest -> fn.params ++ [rest]
-      | None -> fn.params
-    scope {
-      let saved = save_bindings env names
-      defer { env_restore env saved }
-      bind_params env fn.params args
-      match fn.rest with
-      | Some rest -> env_define env rest (list_value (List.drop fixed args))
-      | None -> ()
-      eval_expr env fn.body
-    }
-
-  expand_loop : Env -> Value ->EvalEffects Value
-  let expand_loop env value =
-    match value with
-    | VList [head, ...args] ->
-      match macro_lookup env head with
-      | Some macro -> expand_loop env (expand_call env macro args)
-      | None -> value
-    | _ -> value
-
-  /// Evaluates every expression of `source` in `env`, giving the last value.
-  eval_source : Env -> String ->EvalEffects Value
-  let eval_source env source =
-    match parse_all source with
-    | Err failure -> fail (show_error failure)
-    | Ok forms -> do_forms env forms
-}
+/// Evaluates every expression of `source` in `env`, giving the last value.
+eval_source : Env -> String ->EvalEffects Value
+let eval_source (Env cell) source =
+  match parse_all_cons source with
+  | Err failure -> fail (show_error failure)
+  | Ok forms ->
+    let state = Ref.get cell
+    drive_pure cell state.env (eval_do_pure state.store state.env forms)
 
 /// Evaluates `source` and gives the last value, `VNil` when it is empty.
 eval_text : Env -> String ->EvalEffects Value

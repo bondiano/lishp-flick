@@ -1,0 +1,347 @@
+/// Core evaluation state types (`PureRes`, `XStep`, `Cont`, `IOOp`),
+/// continuation unwinding, and primitive finish helpers.
+module Lishp.Eval.Types exposing (..)
+
+import Lishp.Operators exposing (add_ints, apply_pred, binary_op, mul_ints, sub_ints)
+import Lishp.Value exposing (..)
+import Lishp.Value.Env exposing (..)
+
+/// Side-effecting I/O operations delegated to the outer `Eval` driver.
+type IOOp = IOPrint Value | IORead | IOLoad String
+
+/// Saved cell bindings for restoring a mutable frame after macro expansion.
+type SavedCell = SCellEnd | SCellEntry String (Option Value) SavedCell
+
+/// How to restore the caller's environment after macro expansion finishes.
+type MacroUndo = UCell Int SavedCell | UFrame
+
+/// Single-argument continuation actions sharing one frame constructor.
+type UnaryKind =
+  | UCar
+  | UCdr
+  | UTypeOf
+  | UPrint
+  | USymbol
+  | ULoadEval
+  | ULoadForms
+  | URaise
+  | UEval
+  | UExpandLoop
+
+/// Binary continuation state for operators, predicates, and `cons`.
+type BinKind =
+  | BKOpR Op Expr
+  | BKOpApply Op Value
+  | BKPredR Pred Expr
+  | BKPredApply Pred Value
+  | BKConsR Expr
+  | BKConsApply Value
+
+/// Call resume state when an argument or head suspends on I/O.
+type CallResume =
+  | CRHead Value
+  | CRHeadX (List Expr)
+  | CRCallVals { fn_val : Value; done : List Value; rem : List Expr }
+
+/// Reified continuation frames allocated only on I/O suspension.
+type Cont =
+  | KDone
+  | KRestoreEnv EnvRef Cont
+  | KIf EnvRef Expr Expr Cont
+  | KDo EnvRef Value Cont
+  | KLet EnvRef ParamList Expr Cont
+  | KDef EnvRef String Cont
+  | KSet EnvRef String Cont
+  | KSetDo EnvRef String Expr Cont
+  | KUnary UnaryKind EnvRef Cont
+  | KBin BinKind EnvRef Cont
+  | KCall CallResume EnvRef Cont
+  | KMacroBody EnvRef MacroUndo Cont
+
+/// Result of a pure evaluation step.
+type PureRes = POk Value EnvRef Store | PErr String Store | PSuspend IOOp Store Cont
+
+type alias CallCtx = { caller : EnvRef; target : EnvRef; fn : Fn }
+
+type XStep = XTail EnvRef Expr Store Bool | XRes PureRes
+
+/// Callback signature passed into cold/raw evaluator modules for recursive steps.
+type alias EvalFn = (Store, EnvRef, Expr) -> PureRes
+
+lookup_global : Store -> EnvRef -> String -> PureRes
+let lookup_global store env name =
+  match frame_get name store.root with
+  | Some v -> POk v env store
+  | None -> PErr "undefined variable: \{name}" store
+
+restore_cell_entries : Int -> SavedCell -> Store -> Store
+let restore_cell_entries cell_id saved store =
+  let base = if cell_id == 0 then store.root else store_get_cell store cell_id
+  let mut frame = base
+  let mut cur = saved
+  loop {
+    match cur with
+    | SCellEnd -> break
+    | SCellEntry name old rest ->
+      frame =
+        match old with
+        | Some v -> frame_insert name v frame
+        | None -> frame_remove name frame
+      cur = rest
+  }
+  if cell_id == 0 then store_set_root store frame else store_set_cell store cell_id frame
+
+restore_macro_ok : MacroUndo -> EnvRef -> Store -> (EnvRef, Store)
+let restore_macro_ok undo env store =
+  match undo with
+  | UCell cid saved -> (env, restore_cell_entries cid saved store)
+  | UFrame -> (peel_macro env, store)
+
+restore_macro_err : MacroUndo -> Store -> Store
+let restore_macro_err undo store =
+  match undo with
+  | UCell cid saved -> restore_cell_entries cid saved store
+  | UFrame -> store
+
+cont_next : Cont -> Cont
+let cont_next = fun
+  | KDone -> KDone
+  | KRestoreEnv _ n -> n
+  | KIf _ _ _ n -> n
+  | KDo _ _ n -> n
+  | KLet _ _ _ n -> n
+  | KDef _ _ n -> n
+  | KSet _ _ n -> n
+  | KSetDo _ _ _ n -> n
+  | KUnary _ _ n -> n
+  | KBin _ _ n -> n
+  | KCall _ _ n -> n
+  | KMacroBody _ _ n -> n
+
+unwind_cont : Cont -> Store -> Store
+let unwind_cont cont store =
+  let mut cur = cont
+  let mut st = store
+  loop {
+    match cur with
+    | KDone -> break
+    | KMacroBody _ undo next ->
+      st = restore_macro_err undo st
+      cur = next
+    | other -> cur = cont_next other
+  }
+  st
+
+append_cont : Cont -> Cont -> Cont
+let rec append_cont inner outer =
+  match inner with
+  | KDone -> outer
+  | KRestoreEnv e n -> KRestoreEnv e (append_cont n outer)
+  | KIf e a b n -> KIf e a b (append_cont n outer)
+  | KDo e r n -> KDo e r (append_cont n outer)
+  | KLet e ps b n -> KLet e ps b (append_cont n outer)
+  | KDef e nm n -> KDef e nm (append_cont n outer)
+  | KSet e nm n -> KSet e nm (append_cont n outer)
+  | KSetDo e nm b n -> KSetDo e nm b (append_cont n outer)
+  | KUnary u e n -> KUnary u e (append_cont n outer)
+  | KBin b e n -> KBin b e (append_cont n outer)
+  | KCall c e n -> KCall c e (append_cont n outer)
+  | KMacroBody e u n -> KMacroBody e u (append_cont n outer)
+
+ret_env : EnvRef -> EnvRef -> Bool -> EnvRef
+let ret_env init_env env in_callee = if in_callee then init_env else env
+
+finalize_res : EnvRef -> Bool -> PureRes -> PureRes
+let finalize_res init_env in_callee res =
+  if not in_callee then
+    res
+  else
+    match res with
+    | POk v _ st -> POk v init_env st
+    | PErr m st -> PErr m st
+    | PSuspend io st k -> PSuspend io st (append_cont k (KRestoreEnv init_env KDone))
+
+bind_closure_cell : Store -> EnvRef -> String -> Value -> Store
+let bind_closure_cell store env name val =
+  match val with
+  | VLambda fn ->
+    match fn.env with
+    | Some ERoot ->
+      match env with
+      | ERoot -> store
+      | _ -> store_set_root store (frame_insert name val store.root)
+    | Some (ECell cid _) ->
+      match env with
+      | ECell eid _ when eid == cid -> store
+      | _ -> store_set_cell store cid (frame_insert name val (store_get_cell store cid))
+    | _ -> store
+  | _ -> store
+
+finish_def : Store -> EnvRef -> String -> Value -> (EnvRef, Store)
+let finish_def store env name val =
+  match env with
+  | ERoot | ECell _ _ ->
+    let (env1, st1) = env_define_pure store env name val
+    (env1, bind_closure_cell st1 env name val)
+  | _ ->
+    match val with
+    | VLambda fn ->
+      let (id, st1) = store_alloc_cell store empty_frame
+      let cell_env = ECell id env
+      let self_val = VLambda { ...fn; env = Some cell_env }
+      (cell_env, store_set_cell st1 id (frame_insert name self_val empty_frame))
+    | _ -> (F1 (PCons name PNil) val env, store)
+
+finish_op : Store -> EnvRef -> Op -> (Value, Value) -> PureRes
+let finish_op store env op (av, bv) =
+  match op with
+  | OAdd ->
+    match (av, bv) with
+    | (VInt x, VInt y) -> POk (add_ints x y) env store
+    | _ -> finish_op_slow store env op (av, bv)
+  | OSub ->
+    match (av, bv) with
+    | (VInt x, VInt y) -> POk (sub_ints x y) env store
+    | _ -> finish_op_slow store env op (av, bv)
+  | OMul ->
+    match (av, bv) with
+    | (VInt x, VInt y) -> POk (mul_ints x y) env store
+    | _ -> finish_op_slow store env op (av, bv)
+  | _ -> finish_op_slow store env op (av, bv)
+
+finish_op_slow : Store -> EnvRef -> Op -> (Value, Value) -> PureRes
+let finish_op_slow store env op (av, bv) =
+  match binary_op op av bv with
+  | Ok v -> POk v env store
+  | Err (EvalError msg) -> PErr msg store
+
+finish_pred : Store -> EnvRef -> Pred -> (Value, Value) -> PureRes
+let finish_pred store env pred (av, bv) =
+  match (pred, av, bv) with
+  | (PLt, VInt x, VInt y) -> POk (v_bool (x < y)) env store
+  | (PGt, VInt x, VInt y) -> POk (v_bool (x > y)) env store
+  | (PEq, VInt x, VInt y) -> POk (v_bool (x == y)) env store
+  | (PEq, VNil, VNil) -> POk v_true env store
+  | (PEq, VCons _ _, VNil) | (PEq, VNil, VCons _ _) -> POk v_false env store
+  | (PEq, VString x, VString y) -> POk (v_bool (x == y)) env store
+  | (PEq, VSymbol x, VSymbol y) -> POk (v_bool (x == y)) env store
+  | _ ->
+    match apply_pred pred av bv with
+    | Ok v -> POk v env store
+    | Err (EvalError msg) -> PErr msg store
+
+finish_car : Store -> EnvRef -> Value -> PureRes
+let finish_car store env = fun
+  | VNil -> PErr "cannot get car of nil" store
+  | VCons h _ -> POk h env store
+  | other -> POk other env store
+
+finish_cdr : Store -> EnvRef -> Value -> PureRes
+let finish_cdr store env = fun
+  | VNil -> PErr "cannot get cdr of nil" store
+  | VCons _ t -> POk t env store
+  | _ -> POk VNil env store
+
+finish_cons : Store -> EnvRef -> Value -> Value -> PureRes
+let finish_cons store env head = fun
+  | VNil -> POk (VCons head VNil) env store
+  | VCons h t -> POk (VCons head (VCons h t)) env store
+  | other -> PErr "expected list, got: \{show_value other}" store
+
+finish_symbol : Store -> EnvRef -> Value -> PureRes
+let finish_symbol store env = fun
+  | VString text -> POk (VSymbol text) env store
+  | _ -> PErr "symbol expects a string" store
+
+finish_load_path : Store -> EnvRef -> Value -> PureRes
+let finish_load_path store env = fun
+  | VString p -> PSuspend (IOLoad p) store (KUnary ULoadForms env KDone)
+  | other -> PErr "load expects a string path, got: \{show_value other}" store
+
+unary_arity_err : Special -> String
+let unary_arity_err = fun
+  | SQuote -> "quote expects one expression"
+  | SEval -> "eval expects one expression"
+  | STypeOf -> "typeof expects one argument"
+  | SPrint -> "print expects one argument"
+  | SSymbol -> "symbol expects one argument"
+  | SLoad -> "load expects one path"
+  | SRaise -> "raise expects one argument"
+  | SExpandMacro -> "expand-macro expects one expression"
+  | _ -> "wrong number of arguments"
+
+special_to_unary : Special -> Option UnaryKind
+let special_to_unary = fun
+  | SCar -> Some UCar
+  | SCdr -> Some UCdr
+  | SEval -> Some UEval
+  | STypeOf -> Some UTypeOf
+  | SPrint -> Some UPrint
+  | SSymbol -> Some USymbol
+  | SLoad -> Some ULoadEval
+  | SRaise -> Some URaise
+  | _ -> None
+
+eval_sub_li : Store -> EnvRef -> Int -> Int -> PureRes
+let eval_sub_li store env idx k =
+  match local_slot idx env with
+  | VInt x -> POk (sub_ints x k) env store
+  | other -> finish_op_slow store env OSub (other, VInt k)
+
+eval_add_li : Store -> EnvRef -> Int -> Int -> PureRes
+let eval_add_li store env idx k =
+  match local_slot idx env with
+  | VInt x -> POk (add_ints x k) env store
+  | other -> finish_op_slow store env OAdd (other, VInt k)
+
+eval_cmp_ll : Store -> EnvRef -> Pred -> (Int, Int) -> PureRes
+let eval_cmp_ll store env pred (i, j) =
+  finish_pred store env pred (local_slot i env, local_slot j env)
+
+eval_raw_atom : Store -> EnvRef -> Value -> Option PureRes
+let eval_raw_atom store env = fun
+  | VCons _ _ -> None
+  | VSymbol name ->
+    match env_lookup_pure store env name with
+    | Some found -> Some (POk found env store)
+    | None -> Some (PErr "undefined variable: \{name}" store)
+  | other -> Some (POk other env store)
+
+eval_if_val : Store -> EnvRef -> PureRes -> (Expr, Expr) -> XStep
+let eval_if_val _store env res (t, e) =
+  match res with
+  | POk cv env1 st1 -> XTail env1 (if truthy cv then t else e) st1 false
+  | PErr m st1 -> XRes (PErr m st1)
+  | PSuspend io st1 k -> XRes (PSuspend io st1 (append_cont k (KIf env t e KDone)))
+
+eval_if_cmp_ll : Store -> EnvRef -> Pred -> (Int, Int, Expr, Expr) -> XStep
+let eval_if_cmp_ll store env pred (i, j, t, e) =
+  match (pred, local_slot i env, local_slot j env) with
+  | (PLt, VInt x, VInt y) -> XTail env (if x < y then t else e) store false
+  | (PGt, VInt x, VInt y) -> XTail env (if x > y then t else e) store false
+  | (PEq, VInt x, VInt y) -> XTail env (if x == y then t else e) store false
+  | _ -> eval_if_val store env (eval_cmp_ll store env pred (i, j)) (t, e)
+
+eval_if_lt_li : Store -> EnvRef -> (Int, Int) -> (Expr, Expr) -> XStep
+let eval_if_lt_li store env (idx, k) (t, e) =
+  match local_slot idx env with
+  | VInt x -> XTail env (if x < k then t else e) store false
+  | other -> eval_if_val store env (finish_pred store env PLt (other, VInt k)) (t, e)
+
+eval_if_eq_li : Store -> EnvRef -> (Int, Int) -> (Expr, Expr) -> XStep
+let eval_if_eq_li store env (idx, k) (t, e) =
+  match local_slot idx env with
+  | VInt x -> XTail env (if x == k then t else e) store false
+  | other -> eval_if_val store env (finish_pred store env PEq (other, VInt k)) (t, e)
+
+eval_if_eq_lnil : Store -> EnvRef -> Int -> (Expr, Expr) -> XStep
+let eval_if_eq_lnil store env idx (t, e) =
+  match local_slot idx env with
+  | VNil -> XTail env t store false
+  | _ -> XTail env e store false
+
+lookup_dyn_step : Store -> EnvRef -> String -> XStep
+let lookup_dyn_step store env name =
+  match env_lookup_pure store env name with
+  | Some v -> XRes (POk v env store)
+  | None -> XRes (PErr "undefined variable: \{name}" store)
