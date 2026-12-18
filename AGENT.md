@@ -62,8 +62,9 @@ an older tag. The Go target needs `go` on `PATH` and the grant in `flick.toml`:
   propagate failures with postfix `?`. Evaluation raises `type error
   EvalError` directly in the effect row (`EvalEffects`) and lifts pure
   `Result EvalError` helpers with `?`.
-- Effect rows are shared through row aliases (`EvalServices`, `EvalEffects`,
-  `AppServices`) spread with `...`.
+- Effect rows are shared through named sets (`EvalServices`, `EvalEffects`,
+  `AppServices`), written directly after the arrow (`->EvalEffects`) when a
+  single set supplies the whole row and spread with `...` when extending it.
 - Tests use `suite` / `test` blocks with `expect ... |> to.equal ...` and
   `to.fail_with ...`.
 

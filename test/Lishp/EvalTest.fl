@@ -17,7 +17,7 @@ let fake_terminal =
     display = fun _ -> ()
   }
 
-run : Env -> String ->{...EvalServices} String
+run : Env -> String ->EvalServices String
 let run env source =
   try show_value (eval_text env source) with
   | EvalError message -> "error: \{message}"

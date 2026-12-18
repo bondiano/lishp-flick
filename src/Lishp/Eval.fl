@@ -70,7 +70,7 @@ let env_restore env saved =
     | None -> env_remove env name
 
 rec {
-  eval_expr : Env -> Value ->{...EvalEffects} Value
+  eval_expr : Env -> Value ->EvalEffects Value
   let eval_expr env value =
     match value with
     | VSymbol name ->
@@ -83,10 +83,10 @@ rec {
       | None -> eval_head env head tail
     | _ -> value
 
-  eval_head : Env -> Value -> List Value ->{...EvalEffects} Value
+  eval_head : Env -> Value -> List Value ->EvalEffects Value
   let eval_head env head args = call_head env (eval_expr env head) args
 
-  call_head : Env -> Value -> List Value ->{...EvalEffects} Value
+  call_head : Env -> Value -> List Value ->EvalEffects Value
   let call_head env head args =
     match head with
     | VOp op ->
@@ -102,20 +102,20 @@ rec {
     | VDambda fn -> apply_fn env (env_new (Some env)) fn args
     | other -> fail "cannot call \{show_value other} as a function"
 
-  eval_two : String -> Env -> List Value ->{...EvalEffects} (Value, Value)
+  eval_two : String -> Env -> List Value ->EvalEffects (Value, Value)
   let eval_two name env args =
     let [a, b] = args else fail "wrong number of arguments for \{name}"
     let av = eval_expr env a
     let bv = eval_expr env b
     (av, bv)
 
-  eval_args : Env -> List Value ->{...EvalEffects} List Value
+  eval_args : Env -> List Value ->EvalEffects List Value
   let eval_args env args =
     let mut values = []
     for arg <- args do values = [eval_expr env arg] ++ values
     List.reverse values
 
-  apply_fn : Env -> Env -> Fn -> List Value ->{...EvalEffects} Value
+  apply_fn : Env -> Env -> Fn -> List Value ->EvalEffects Value
   let apply_fn caller env fn args =
     match (args, fn.params) with
     | ([], []) ->
@@ -132,7 +132,7 @@ rec {
       env_define env rest (list_value (eval_args caller args))
       eval_expr env fn.body
 
-  do_forms : Env -> List Value ->{...EvalEffects} Value
+  do_forms : Env -> List Value ->EvalEffects Value
   let do_forms env = fun
     | [] -> VNil
     | [form] -> eval_expr env form
@@ -140,7 +140,7 @@ rec {
       ignore (eval_expr env form)
       do_forms env rest
 
-  special : Env -> Special -> List Value ->{...EvalEffects} Value
+  special : Env -> Special -> List Value ->EvalEffects Value
   let special env form args =
     match form with
     | SDef -> special_def env args
@@ -163,7 +163,7 @@ rec {
     | SRaise -> special_raise env args
     | SExpandMacro -> special_expand_macro env args
 
-  special_def : Env -> List Value ->{...EvalEffects} Value
+  special_def : Env -> List Value ->EvalEffects Value
   let special_def env args =
     let [name_value, value_form] = args else fail "def expects a name and a value"
     let VSymbol name = name_value else fail "def expects a symbol"
@@ -172,7 +172,7 @@ rec {
     bind_closure name value
     VNil
 
-  special_set : Env -> List Value ->{...EvalEffects} Value
+  special_set : Env -> List Value ->EvalEffects Value
   let special_set env args =
     let [name_value, value_form] = args else fail "set! expects a name and a value"
     let VSymbol name = name_value else fail "set! expects a symbol"
@@ -181,7 +181,7 @@ rec {
     env_set env name value
     VNil
 
-  special_if : Env -> List Value ->{...EvalEffects} Value
+  special_if : Env -> List Value ->EvalEffects Value
   let special_if env = fun
     | [condition, then_form] ->
       if truthy (eval_expr env condition) then eval_expr env then_form else VNil
@@ -194,12 +194,12 @@ rec {
     | [value] -> value
     | _ -> fail "quote expects one expression"
 
-  special_eval : Env -> List Value ->{...EvalEffects} Value
+  special_eval : Env -> List Value ->EvalEffects Value
   let special_eval env args =
     let [form] = args else fail "eval expects one expression"
     eval_expr env (eval_expr env form)
 
-  special_car : Env -> List Value ->{...EvalEffects} Value
+  special_car : Env -> List Value ->EvalEffects Value
   let special_car env args =
     let [form] = args else fail "car expects one argument"
     match eval_expr env form with
@@ -207,7 +207,7 @@ rec {
     | VList [head, ..._] -> head
     | other -> other
 
-  special_cdr : Env -> List Value ->{...EvalEffects} Value
+  special_cdr : Env -> List Value ->EvalEffects Value
   let special_cdr env args =
     let [form] = args else fail "cdr expects one argument"
     match eval_expr env form with
@@ -215,7 +215,7 @@ rec {
     | VList [_, ...rest] -> list_value rest
     | _ -> VNil
 
-  special_cons : Env -> List Value ->{...EvalEffects} Value
+  special_cons : Env -> List Value ->EvalEffects Value
   let special_cons env args =
     let [head_form, tail_form] = args else fail "cons expects two arguments"
     let head = eval_expr env head_form
@@ -224,12 +224,12 @@ rec {
     | VList items -> VList ([head] ++ items)
     | other -> fail "expected list, got: \{show_value other}"
 
-  special_typeof : Env -> List Value ->{...EvalEffects} Value
+  special_typeof : Env -> List Value ->EvalEffects Value
   let special_typeof env args =
     let [form] = args else fail "typeof expects one argument"
     VString (type_name (eval_expr env form))
 
-  special_read : List Value ->{...EvalEffects} Value
+  special_read : List Value ->EvalEffects Value
   let special_read _args =
     let line =
       Terminal.read_line () catch
@@ -239,20 +239,20 @@ rec {
     | Ok None -> VNil
     | Ok (Some value) -> value
 
-  special_print : Env -> List Value ->{...EvalEffects} Value
+  special_print : Env -> List Value ->EvalEffects Value
   let special_print env args =
     let [form] = args else fail "print expects one argument"
     let value = eval_expr env form
     Platform.stdout_line (show_value value)
     value
 
-  special_symbol : Env -> List Value ->{...EvalEffects} Value
+  special_symbol : Env -> List Value ->EvalEffects Value
   let special_symbol env args =
     let [form] = args else fail "symbol expects one argument"
     let VString text = eval_expr env form else fail "symbol expects a string"
     VSymbol text
 
-  special_lambda : Env -> List Value ->{...EvalEffects} Value
+  special_lambda : Env -> List Value ->EvalEffects Value
   let special_lambda env args =
     let [params_form, body] = args else fail "lambda expects arguments and a body"
     let (params, rest) = (lambda_params params_form)?
@@ -270,29 +270,29 @@ rec {
     let (params, rest) = (lambda_params params_form)?
     VMacro { params = params; rest = rest; body = body; env = None }
 
-  special_load : Env -> List Value ->{...EvalEffects} Value
+  special_load : Env -> List Value ->EvalEffects Value
   let special_load env args =
     let [form] = args else fail "load expects one path"
     let value = eval_expr env form
     let VString path = value else fail "load expects a string path, got: \{show_value value}"
     load_forms env path
 
-  load_forms : Env -> String ->{...EvalEffects} Value
+  load_forms : Env -> String ->EvalEffects Value
   let load_forms env path =
     let Some text = read_file_option path else fail "failed to read file: \{path}"
     eval_source env text
 
-  special_raise : Env -> List Value ->{...EvalEffects} Value
+  special_raise : Env -> List Value ->EvalEffects Value
   let special_raise env args =
     let [form] = args else fail "raise expects one argument"
     fail (show_value (eval_expr env form))
 
-  special_expand_macro : Env -> List Value ->{...EvalEffects} Value
+  special_expand_macro : Env -> List Value ->EvalEffects Value
   let special_expand_macro env args =
     let [value] = args else fail "expand-macro expects one expression"
     expand_loop env value
 
-  expand_call : Env -> Fn -> List Value ->{...EvalEffects} Value
+  expand_call : Env -> Fn -> List Value ->EvalEffects Value
   let expand_call env fn args =
     let fixed = List.length fn.params
     let given = List.length args
@@ -312,7 +312,7 @@ rec {
       eval_expr env fn.body
     }
 
-  expand_loop : Env -> Value ->{...EvalEffects} Value
+  expand_loop : Env -> Value ->EvalEffects Value
   let expand_loop env value =
     match value with
     | VList [head, ...args] ->
@@ -322,7 +322,7 @@ rec {
     | _ -> value
 
   /// Evaluates every expression of `source` in `env`, giving the last value.
-  eval_source : Env -> String ->{...EvalEffects} Value
+  eval_source : Env -> String ->EvalEffects Value
   let eval_source env source =
     match parse_all source with
     | Err failure -> fail (show_error failure)
@@ -330,5 +330,5 @@ rec {
 }
 
 /// Evaluates `source` and gives the last value, `VNil` when it is empty.
-eval_text : Env -> String ->{...EvalEffects} Value
+eval_text : Env -> String ->EvalEffects Value
 let eval_text = eval_source

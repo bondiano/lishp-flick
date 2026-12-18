@@ -61,13 +61,13 @@ let read_line_option () =
   Some (Terminal.read_line ()) catch
   | Terminal.QuitError -> None
 
-eval_all : Env -> List Value ->{...EvalServices} Unit
+eval_all : Env -> List Value ->EvalServices Unit
 let eval_all env forms =
   for form <- forms do
     try Platform.stdout_line (show_value (eval_expr env form)) with
     | EvalError message -> Platform.stderr_line "Error: \{message}"
 
-repl_loop : Env ->{...AppServices} Unit
+repl_loop : Env ->AppServices Unit
 let repl_loop env =
   let mut buffer = ""
   loop {
