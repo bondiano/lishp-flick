@@ -35,13 +35,25 @@ an older tag. The Go target needs `go` on `PATH` and the grant in `flick.toml`:
 - `src/App/Commands.fl`: every `cli` block and its flags, arguments and
   subcommands. No evaluation and no I/O here.
 - `src/App/Handlers.fl`: the work behind the commands and the REPL.
-- `src/Lishp/Value.fl`: the value model, `EvalError`, the `HashMap`-backed
-  environment and its mutation.
-- `src/Lishp/Parser.fl`: text to values.
-- `src/Lishp/Operators.fl`: the binary operators and predicates.
-- `src/Lishp/Parameters.fl`: the parameter list of `lambda`, `dambda` and
-  `macro`.
-- `src/Lishp/Eval.fl`: evaluation, the special forms and macro expansion.
+- `src/Lishp/Value.fl`: value model (`VInt`/`VBigInt`, `VCons` lists, compiled
+  `Expr` AST, `Store`, `Env`, `env_new`, printing and structural equality).
+- `src/Lishp/Value/Env.fl`: pure positional frame (`F1`–`F3`, `FMany`) and
+  `HashMap`-backed cell store lookup/mutation operations.
+- `src/Lishp/Parser.fl`: single-pass index-based parser from text to cons-list
+  values.
+- `src/Lishp/Operators.fl`: unboxed `Int` fast-path binary operators and
+  predicates with exact 32-bit overflow promotion to `BigInt`.
+- `src/Lishp/Parameters.fl`: parameter list parsing and static frame-mutability
+  analysis for `lambda`, `dambda` and `macro`.
+- `src/Lishp/Compile.fl`: compiles function/macro bodies and cached macro
+  expansions into `Expr` trees with lexical `(depth, slot)` addressing,
+  super-instructions, and global call-site metadata.
+- `src/Lishp/Eval/` (`Types.fl`, `Bind.fl`, `Call.fl`, `Raw.fl`, `Core.fl`,
+  `Resume.fl`): pure direct-style evaluator with in-place tail-call
+  optimization, guarded macro expansion caching, and lazy I/O continuations.
+- `src/Lishp/Eval.fl`: thin `EvalEffects` driver bridging `Env (Ref EnvState)`
+  and I/O operations (`print`, `read`, `load`) to `Lishp.Eval.Core` and
+  `Lishp.Eval.Resume`.
 
 ## Conventions
 
@@ -53,8 +65,8 @@ an older tag. The Go target needs `go` on `PATH` and the grant in `flick.toml`:
   keyword tables, and keep functions under the default linter limits (60
   lines, 10 branches, 4 nesting levels, 4 parameters, `short-functions =
   "require"`, `no-let-assert = true`).
-- `special` is a dispatcher: each arm calls a `special_*` helper (or
-  `do_forms`) and nothing else.
+- `special_raw` is a dispatcher: each arm calls a `special_*_raw` helper (or
+  returns an `XStep`) and nothing else.
 - `_` on a type of another module is fine. On `Value` in `Value.fl` it hides
   constructors: `[lint] allow = ["FLICK-T055"]` covers `truthy`, `repr` and
   `eq_value`.
@@ -70,9 +82,11 @@ an older tag. The Go target needs `go` on `PATH` and the grant in `flick.toml`:
 
 ## Known non-FP spots
 
-- `Env` is a `Ref` of a `HashMap`, mutated by `env_define`, `env_set` and
-  `env_remove`. This is the Lisp environment; keep all mutation in
-  `Lishp.Value`.
-- Macros expand by mutating the call environment (`expand_call` saves
-  bindings and restores them unconditionally via `scope { defer { ... } ... }`).
-  Keep the save/restore in one place.
+- `Env` wraps `Ref EnvState` (`{ store : Store; env : EnvRef }`) at the outer
+  `Eval` / REPL / CLI boundary. Inside `Lishp.Eval.*`, all evaluation is pure
+  over immutable values (`Store`, `EnvRef`) with local `mut` loop variables for
+  in-place TCO and iterative scans; only `Eval.drive_pure` updates the `Ref`.
+- Mutable macro expansion (`macro.mutable == true`) saves/restores overwritten
+  bindings via `MacroUndo` (`UCell` / `UFrame`) on normal return and via
+  `unwind_cont` on error or I/O failure. Pure macros run in immutable positional
+  frames with no undo state.

@@ -42,16 +42,21 @@ means the program runs without it, as in the original.
 
 ## The language
 
-- `src/Lishp/Value.fl`: the value model (numbers, strings, symbols, lists,
-  lexical `lambda`, dynamic `dambda`, `macro`, special forms, operators,
-  predicates), `EvalError`, and `HashMap`-backed lexical environments behind
-  `Ref`s.
-- `src/Lishp/Parser.fl`: reads source text into values.
-- `src/Lishp/Operators.fl` & `src/Lishp/Parameters.fl`: binary operators,
-  predicates, and parameter lists.
-- `src/Lishp/Eval.fl`: direct-style evaluator using typed `EvalError`,
-  service-row aliases (`EvalServices`, `EvalEffects`), and scoped `defer`
-  cleanup during macro expansion.
+- `src/Lishp/Value.fl` & `src/Lishp/Value/Env.fl`: the value model
+  (`VInt`/`VBigInt`, `VCons` lists, compiled `Expr` nodes, `lambda`, `dambda`,
+  `macro`, special forms, operators, predicates), `EvalError`, positional
+  lexical frames, and `HashMap`-backed mutable cells.
+- `src/Lishp/Parser.fl`: single-pass index-based reader from source text into
+  values.
+- `src/Lishp/Operators.fl` & `src/Lishp/Parameters.fl`: unboxed 32-bit `Int`
+  operators with `BigInt` overflow promotion, predicates, parameter lists, and
+  frame-mutability analysis.
+- `src/Lishp/Compile.fl` & `src/Lishp/Eval/` (`Types.fl`, `Bind.fl`, `Call.fl`,
+  `Raw.fl`, `Core.fl`, `Resume.fl`): lexical `(depth, slot)` compiler and pure
+  direct-style evaluator with in-place TCO, guarded macro expansion caching,
+  and lazy I/O continuations.
+- `src/Lishp/Eval.fl`: `EvalEffects` driver bridging `Env` and I/O (`print`,
+  `read`, `load`) to `Lishp.Eval.Core` and `Lishp.Eval.Resume`.
 - `src/App/`: the `run`/`repl` command line (`Commands.fl`, `Handlers.fl`,
   `Main.fl`) and the cross-target stdin layer (`Stdin.fl`).
 
@@ -69,10 +74,20 @@ means the program runs without it, as in the original.
 ## Tests
 
 ```sh
-flick test --project . --target go      # 20 tests on the Go backend
-flick test --project . --target vm      # 20 tests on the Flick VM
+flick test --project . --target go      # 23 tests on the Go backend
+flick test --project . --target vm      # 23 tests on the Flick VM
 ./verify.sh                             # examples on the Go binary, byte for byte
 ./verify.sh --vm                        # examples on the VM image, byte for byte
+```
+
+## Benchmarks
+
+Cross-target benchmarks across Go, JS (`rt` and `effect`), and Flick VM live in
+`bench/` and are documented (baseline, optimizations, and before/after results)
+in [`docs/benchmarks.md`](docs/benchmarks.md):
+
+```sh
+./bench/run.sh --targets "go js-rt js-effect vm-interp vm-native"
 ```
 
 ## Credit
