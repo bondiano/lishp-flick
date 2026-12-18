@@ -1,0 +1,10 @@
+;; Classic Takeuchi benchmark (3-arg calls, multi-param binding, recursion)
+(defn tak (x y z)
+  (if (_<_ y x)
+      (tak (tak (_-_ x 1) y z)
+           (tak (_-_ y 1) z x)
+           (tak (_-_ z 1) x y))
+      z))
+
+(defn bench ()
+  (tak 12 6 0))

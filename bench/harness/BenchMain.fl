@@ -1,0 +1,201 @@
+/// Cross-target benchmark harness for lishp-flick (JS rt, JS effect, Go, VM).
+module Bench.Main exposing (main)
+
+import App
+import App.Stdin
+import BigInt
+import Clock
+import File
+import Host
+import Lishp.Eval exposing (EvalServices, eval_expr, eval_source, read_file_option)
+import Lishp.Parser exposing (parse_all, parse_one, show_error)
+import Lishp.Value exposing (EvalError(..), Value, env_new, show_value)
+import Platform
+
+type alias BenchServices = {Host.Clock, Host.Environment, Host.Arguments, ...EvalServices}
+
+type alias BenchSpec = { name : String; file : String; expected : String }
+
+type alias Config = { warmup : Int; iters : Int; only : Option String; check : Bool }
+
+specs : List BenchSpec
+let specs = [
+  { name = "fib"; file = "bench/cases/fib.lsp"; expected = "6765" },
+  { name = "fib_std"; file = "bench/cases/fib_std.lsp"; expected = "377" },
+  { name = "tak"; file = "bench/cases/tak.lsp"; expected = "1" },
+  { name = "tail_loop"; file = "bench/cases/tail_loop.lsp"; expected = "14167" },
+  { name = "list_ops"; file = "bench/cases/list_ops.lsp"; expected = "32040" },
+  { name = "mergesort"; file = "bench/cases/mergesort.lsp"; expected = "405734284" },
+  { name = "nqueens"; file = "bench/cases/nqueens.lsp"; expected = "40" },
+  { name = "closures_state"; file = "bench/cases/closures_state.lsp"; expected = "5792400" },
+  { name = "macros_match"; file = "bench/cases/macros_match.lsp"; expected = "6534" },
+  { name = "bigint"; file = "bench/cases/bigint.lsp"; expected = "19674229029986810588060276291250" },
+  { name = "knight_setup"; file = "bench/cases/knight_setup.lsp"; expected = "68" },
+]
+
+parse_args : List String -> Config -> Config
+let rec parse_args args cfg =
+  match args with
+  | ["--warmup", n, ...rest] ->
+    let w = Option.with_default cfg.warmup (Int.parse n)
+    parse_args rest { ...cfg; warmup = w }
+  | ["--iters", n, ...rest] ->
+    let k = Option.with_default cfg.iters (Int.parse n)
+    parse_args rest { ...cfg; iters = k }
+  | ["--only", name, ...rest] -> parse_args rest { ...cfg; only = Some name }
+  | ["--no-check", ...rest] -> parse_args rest { ...cfg; check = false }
+  | [_, ...rest] -> parse_args rest cfg
+  | [] -> cfg
+
+pad3 : BigInt -> String
+let pad3 n =
+  let s = BigInt.to_string n
+  let len = String.length s
+  if len == 1 then "00\{s}" else if len == 2 then "0\{s}" else s
+
+format_ms : BigInt -> String
+let format_ms nanos =
+  let micros = (nanos + 500n) / 1000n
+  let whole = micros / 1000n
+  let frac = micros % 1000n
+  "\{BigInt.to_string whole}.\{pad3 frac}"
+
+insert_sorted : BigInt -> List BigInt -> List BigInt
+let rec insert_sorted x = fun
+  | [] -> [x]
+  | [y, ...rest] -> if x <= y then [x, y] ++ rest else [y] ++ insert_sorted x rest
+
+sort_bigints : List BigInt -> List BigInt
+let rec sort_bigints = fun
+  | [] -> []
+  | [x, ...rest] -> insert_sorted x (sort_bigints rest)
+
+report : String -> List BigInt -> String ->{Host.Console} Unit
+let report name samples result =
+  let sorted = sort_bigints samples
+  let n = List.length sorted
+  let min_ns = Option.with_default 0n (List.get 0 sorted)
+  let med_ns = Option.with_default 0n (List.get (n / 2) sorted)
+  let max_ns = Option.with_default 0n (List.get (n - 1) sorted)
+  Platform.stdout_line
+    "BENCH\t\{name}\t\{format_ms med_ns}\t\{format_ms min_ns}\t\{format_ms max_ns}\t\{result}"
+
+should_run : Config -> String -> Bool
+let should_run cfg name =
+  match cfg.only with
+  | None -> true
+  | Some target -> target == name
+
+check_expected : Bool -> String -> String -> String ->{; AppError} Unit
+let check_expected enabled name expected actual =
+  if enabled && not (String.is_empty expected) && actual != expected then
+    App.fail "benchmark \{name} mismatch: expected \{expected}, got \{actual}"
+
+bench_parse_std : Config -> String ->{...BenchServices; AppError} Unit
+let bench_parse_std cfg std_src =
+  if should_run cfg "parse_std" then
+    let mut count = 0
+    let mut w = 0
+    loop {
+      if w >= cfg.warmup then break
+      match parse_all std_src with
+      | Ok forms -> count = List.length forms
+      | Err err -> App.fail (show_error err)
+      w = w + 1
+    }
+    let mut samples = []
+    let mut i = 0
+    loop {
+      if i >= cfg.iters then break
+      let t0 = Clock.monotonic_time_nanos ()
+      match parse_all std_src with
+      | Ok forms ->
+        let t1 = Clock.monotonic_time_nanos ()
+        count = List.length forms
+        samples = [t1 - t0] ++ samples
+      | Err err -> App.fail (show_error err)
+      i = i + 1
+    }
+    report "parse_std" samples (show count)
+
+bench_load_std : Config -> String ->{...BenchServices; AppError} Unit
+let bench_load_std cfg std_src =
+  if should_run cfg "load_std" then
+    let mut w = 0
+    loop {
+      if w >= cfg.warmup then break
+      let env = env_new None
+      ignore (eval_source env std_src) catch
+      | EvalError msg -> App.fail msg
+      w = w + 1
+    }
+    let mut samples = []
+    let mut i = 0
+    loop {
+      if i >= cfg.iters then break
+      let t0 = Clock.monotonic_time_nanos ()
+      let env = env_new None
+      ignore (eval_source env std_src) catch
+      | EvalError msg -> App.fail msg
+      let t1 = Clock.monotonic_time_nanos ()
+      samples = [t1 - t0] ++ samples
+      i = i + 1
+    }
+    report "load_std" samples "ok"
+
+parse_call_bench : Unit ->{; AppError} Value
+let parse_call_bench () =
+  match parse_one "(bench)" with
+  | Ok (Some form) -> form
+  | Ok None -> App.fail "empty call form"
+  | Err err -> App.fail (show_error err)
+
+bench_case : Config -> String -> Value -> BenchSpec ->{...BenchServices; AppError} Unit
+let bench_case cfg std_src call_form spec =
+  if should_run cfg spec.name then
+    let Some src = read_file_option spec.file else App.fail "cannot read \{spec.file}"
+    let env = env_new None
+    ignore (eval_source env std_src) catch
+    | EvalError msg -> App.fail "std.lsp: \{msg}"
+    ignore (eval_source env src) catch
+    | EvalError msg -> App.fail "\{spec.file}: \{msg}"
+    let mut last = ""
+    let mut w = 0
+    loop {
+      if w >= cfg.warmup then break
+      let value =
+        eval_expr env call_form catch
+        | EvalError msg -> App.fail "\{spec.name}: \{msg}"
+      last = show_value value
+      check_expected cfg.check spec.name spec.expected last
+      w = w + 1
+    }
+    let mut samples = []
+    let mut i = 0
+    loop {
+      if i >= cfg.iters then break
+      let t0 = Clock.monotonic_time_nanos ()
+      let value =
+        eval_expr env call_form catch
+        | EvalError msg -> App.fail "\{spec.name}: \{msg}"
+      let t1 = Clock.monotonic_time_nanos ()
+      last = show_value value
+      check_expected cfg.check spec.name spec.expected last
+      samples = [t1 - t0] ++ samples
+      i = i + 1
+    }
+    report spec.name samples last
+
+run_all : Unit ->{...BenchServices; AppError} Unit
+let run_all () =
+  let cfg = parse_args (Platform.args ()) { warmup = 1; iters = 5; only = None; check = true }
+  let Some std_src = read_file_option "std.lsp" else App.fail "cannot read std.lsp"
+  let call_form = parse_call_bench ()
+  bench_parse_std cfg std_src
+  bench_load_std cfg std_src
+  for spec <- specs do bench_case cfg std_src call_form spec
+
+main : Unit ->{Host.Clock, Host.Environment, Host.Arguments, Host.Console, Async; AppError} Unit
+let main () = provide File.node {
+  provide App.Stdin.live { run_all () }
+}
