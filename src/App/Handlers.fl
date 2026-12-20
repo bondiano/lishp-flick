@@ -27,12 +27,15 @@ let std_candidates () =
     | None -> ["std.lsp"]
 
 first_readable : List String ->{Async, File.FileSystem} Option (String, String)
-let rec first_readable = fun
-  | [] -> None
-  | [path, ...rest] ->
+let first_readable paths =
+  let mut found = None
+  for path <- paths do
     match read_file_option path with
-    | Some text -> Some (path, text)
-    | None -> first_readable rest
+    | Some text ->
+      found = Some (path, text)
+      break
+    | None -> ()
+  found
 
 load_std : Env ->{...AppServices; EvalError} Unit
 let load_std env =

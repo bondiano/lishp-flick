@@ -192,9 +192,7 @@ let default_val = fun
   | None -> VNil
 
 default_env : EnvRef -> Option EnvRef -> EnvRef
-let default_env fallback = fun
-  | Some e -> e
-  | None -> fallback
+let default_env fallback opt = Option.with_default fallback opt
 
 reverse_cons : Value -> Value
 let reverse_cons items =
@@ -399,44 +397,42 @@ let show_bool = fun
   | true -> "true"
   | false -> "false"
 
-rec {
-  show_fn : String -> Fn -> String
-  let show_fn name fn = "(\{name} (\{show_params fn}) \{show_value fn.body})"
+show_fn : (Value -> String) -> String -> Fn -> String
+let show_fn show_item name fn = "(\{name} (\{show_params fn}) \{show_item fn.body})"
 
-  show_cons : Value -> String
-  let show_cons items =
-    let mut cur = items
-    let mut out = "("
-    let mut first = true
-    loop {
-      match cur with
-      | VNil -> break
-      | VCons h t ->
-        let s = show_value h
-        out = if first then out ++ s else "\{out} \{s}"
-        first = false
-        cur = t
-      | _ -> break
-    }
-    out ++ ")"
+show_cons : (Value -> String) -> Value -> String
+let show_cons show_item items =
+  let mut cur = items
+  let mut out = "("
+  let mut first = true
+  loop {
+    match cur with
+    | VNil -> break
+    | VCons h t ->
+      let s = show_item h
+      out = if first then out ++ s else "\{out} \{s}"
+      first = false
+      cur = t
+    | _ -> break
+  }
+  out ++ ")"
 
-  show_value : Value -> String
-  let show_value = fun
-    | VNil -> "nil"
-    | VInt n -> show n
-    | VBigInt n -> BigInt.to_string n
-    | VFloat f -> show f
-    | VBool b -> show_bool b
-    | VString s -> quote_string s
-    | VSymbol name -> name
-    | VCons h t -> show_cons (VCons h t)
-    | VLambda fn -> show_fn "lambda" fn
-    | VDambda fn -> show_fn "dambda" fn
-    | VMacro fn -> show_fn "macro" fn
-    | VSpecial sp -> special_name sp
-    | VOp op -> op_name op
-    | VPred pred -> pred_name pred
-}
+show_value : Value -> String
+let rec show_value = fun
+  | VNil -> "nil"
+  | VInt n -> show n
+  | VBigInt n -> BigInt.to_string n
+  | VFloat f -> show f
+  | VBool b -> show_bool b
+  | VString s -> quote_string s
+  | VSymbol name -> name
+  | VCons h t -> show_cons show_value (VCons h t)
+  | VLambda fn -> show_fn show_value "lambda" fn
+  | VDambda fn -> show_fn show_value "dambda" fn
+  | VMacro fn -> show_fn show_value "macro" fn
+  | VSpecial sp -> special_name sp
+  | VOp op -> op_name op
+  | VPred pred -> pred_name pred
 
 /// What `print` and `_++_` insert for a value: a string without its quotes.
 repr : Value -> String
@@ -444,42 +440,40 @@ let repr = fun
   | VString s -> s
   | other -> show_value other
 
-rec {
-  eq_cons : Value -> Value -> Bool
-  let eq_cons xs ys =
-    let mut a = xs
-    let mut b = ys
-    let mut res = true
-    loop {
-      match (a, b) with
-      | (VNil, VNil) -> break
-      | (VCons xh xt, VCons yh yt) ->
-        if eq_value xh yh then
-          a = xt
-          b = yt
-        else
-          res = false
-          break
-      | _ ->
+eq_cons : (Value -> Value -> Bool) -> Value -> Value -> Bool
+let eq_cons eq_item xs ys =
+  let mut a = xs
+  let mut b = ys
+  let mut res = true
+  loop {
+    match (a, b) with
+    | (VNil, VNil) -> break
+    | (VCons xh xt, VCons yh yt) ->
+      if eq_item xh yh then
+        a = xt
+        b = yt
+      else
         res = false
         break
-    }
-    res
+    | _ ->
+      res = false
+      break
+  }
+  res
 
-  eq_value : Value -> Value -> Bool
-  let eq_value = fun
-    | VNil, VNil -> true
-    | VInt x, VInt y -> x == y
-    | VBigInt x, VBigInt y -> x == y
-    | VInt x, VBigInt y -> into x == y
-    | VBigInt x, VInt y -> x == into y
-    | VFloat x, VFloat y -> x == y
-    | VBool x, VBool y -> x == y
-    | VString x, VString y -> x == y
-    | VSymbol x, VSymbol y -> x == y
-    | VCons xh xt, VCons yh yt -> eq_cons (VCons xh xt) (VCons yh yt)
-    | VSpecial x, VSpecial y -> x == y
-    | VOp x, VOp y -> x == y
-    | VPred x, VPred y -> x == y
-    | _, _ -> false
-}
+eq_value : Value -> Value -> Bool
+let rec eq_value = fun
+  | VNil, VNil -> true
+  | VInt x, VInt y -> x == y
+  | VBigInt x, VBigInt y -> x == y
+  | VInt x, VBigInt y -> into x == y
+  | VBigInt x, VInt y -> x == into y
+  | VFloat x, VFloat y -> x == y
+  | VBool x, VBool y -> x == y
+  | VString x, VString y -> x == y
+  | VSymbol x, VSymbol y -> x == y
+  | VCons xh xt, VCons yh yt -> eq_cons eq_value (VCons xh xt) (VCons yh yt)
+  | VSpecial x, VSpecial y -> x == y
+  | VOp x, VOp y -> x == y
+  | VPred x, VPred y -> x == y
+  | _, _ -> false

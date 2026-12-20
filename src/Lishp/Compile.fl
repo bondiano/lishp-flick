@@ -19,6 +19,12 @@ import Lishp.Value.Env exposing (frame_get)
 
 type alias CCtx = { root : FrameMap; cenv : CEnv }
 
+type alias CompileFn = CCtx -> Int -> Value -> (Expr, Int)
+
+type DoSteps = DSEnd | DSLet ParamList Expr DoSteps | DSSet String Expr DoSteps
+
+type ExprCons = ECEnd | ECCons Expr ExprCons
+
 /// Returns whether a variable name is bound in any enclosing lexical frame.
 cenv_binds : CEnv -> String -> Bool
 let cenv_binds start name =
@@ -64,13 +70,21 @@ let can_let_bind = fun
   | _ -> false
 
 collect_free_syms : ParamList -> Value -> ParamList -> ParamList
-let rec collect_free_syms bound expr acc =
-  match expr with
-  | VCons (VSpecial SQuote) _ -> acc
-  | VSymbol name ->
-    if param_index name bound < 0 && param_index name acc < 0 then PCons name acc else acc
-  | VCons h t -> collect_free_syms bound t (collect_free_syms bound h acc)
-  | _ -> acc
+let collect_free_syms bound expr acc =
+  let mut stack = VCons expr VNil
+  let mut out = acc
+  loop {
+    match stack with
+    | VNil -> break
+    | VCons (VCons (VSpecial SQuote) _) rest -> stack = rest
+    | VCons (VSymbol name) rest ->
+      if param_index name bound < 0 && param_index name out < 0 then out = PCons name out
+      stack = rest
+    | VCons (VCons h t) rest -> stack = VCons h (VCons t rest)
+    | VCons _ rest -> stack = rest
+    | _ -> break
+  }
+  out
 
 is_lambda_alias : FrameMap -> String -> Bool
 let is_lambda_alias root name =
@@ -78,213 +92,265 @@ let is_lambda_alias root name =
   | Some (VSpecial SLambda) -> true
   | _ -> false
 
-rec {
-  compile_list_args : CCtx -> Int -> Value -> (List Expr, Int)
-  let compile_list_args ctx sid args =
-    let mut cur = args
-    let mut next_id = sid
-    let mut rev = []
-    loop {
-      match cur with
-      | VCons h t ->
-        let (e, s1) = compile_expr ctx next_id h
-        rev = [e] ++ rev
-        next_id = s1
-        cur = t
-      | _ -> break
-    }
-    (List.reverse rev, next_id)
+reverse_exprs : ExprCons -> ExprCons
+let reverse_exprs items =
+  let mut cur = items
+  let mut acc = ECEnd
+  loop {
+    match cur with
+    | ECEnd -> break
+    | ECCons h t ->
+      acc = ECCons h acc
+      cur = t
+  }
+  acc
 
-  compile_do : CCtx -> Int -> Value -> (Expr, Int)
-  let compile_do ctx sid forms =
-    match forms with
-    | VNil -> (XLit VNil, sid)
-    | VCons form VNil -> compile_expr ctx sid form
-    | VCons (VCons (VSpecial SDef) (VCons (VSymbol name) (VCons val_f VNil))) rest ->
-      if can_let_bind ctx.cenv then
-        let (e1, s1) = compile_expr ctx sid val_f
-        let ps = PCons name PNil
-        let (e2, s2) = compile_do { ...ctx; cenv = CFrame ps ctx.cenv } s1 rest
-        (XLet ps e1 e2, s2)
-      else
-        (XRaw (VCons (VSpecial SDo) forms), sid)
+expr_cons_to_list : ExprCons -> List Expr
+let expr_cons_to_list items =
+  Seq.to_list
+    (Seq.unfold
+      (fun
+        | ECCons h t -> Some (h, t)
+        | ECEnd -> None
+      )
+      items)
+
+compile_list_args : CompileFn -> CCtx -> Int -> Value -> (List Expr, Int)
+let compile_list_args compile ctx sid args =
+  let mut cur = args
+  let mut next_id = sid
+  let mut rev = ECEnd
+  loop {
+    match cur with
+    | VCons h t ->
+      let (e, s1) = compile ctx next_id h
+      rev = ECCons e rev
+      next_id = s1
+      cur = t
+    | _ -> break
+  }
+  (expr_cons_to_list (reverse_exprs rev), next_id)
+
+wrap_do_steps : DoSteps -> Expr -> Expr
+let wrap_do_steps steps tail =
+  let mut cur = steps
+  let mut res = tail
+  loop {
+    match cur with
+    | DSEnd -> break
+    | DSLet ps e1 rest ->
+      res = XLet ps e1 res
+      cur = rest
+    | DSSet name e1 rest ->
+      res = XSetDo name e1 res
+      cur = rest
+  }
+  res
+
+compile_do : CompileFn -> CCtx -> Int -> Value -> (Expr, Int)
+let compile_do compile start_ctx start_sid forms =
+  let mut ctx = start_ctx
+  let mut sid = start_sid
+  let mut cur = forms
+  let mut steps = DSEnd
+  let mut tail = XLit VNil
+  loop {
+    match cur with
+    | VNil -> break
+    | VCons form VNil ->
+      let (e, s1) = compile ctx sid form
+      tail = e
+      sid = s1
+      break
+    | VCons (VCons (VSpecial SDef) (VCons (VSymbol name) (VCons val_f VNil))) rest when can_let_bind
+      ctx.cenv ->
+      let (e1, s1) = compile ctx sid val_f
+      let ps = PCons name PNil
+      steps = DSLet ps e1 steps
+      ctx = { ...ctx; cenv = CFrame ps ctx.cenv }
+      sid = s1
+      cur = rest
     | VCons (VCons (VSpecial SSet) (VCons (VSymbol name) (VCons val_f VNil))) rest ->
-      let (e1, s1) = compile_expr ctx sid val_f
-      let (e2, s2) = compile_do ctx s1 rest
-      (XSetDo name e1 e2, s2)
-    | _ -> (XRaw (VCons (VSpecial SDo) forms), sid)
-
-  compile_lambda_tmpl : CCtx -> Int -> Value -> Value -> Option (Fn, Int)
-  let compile_lambda_tmpl ctx sid pform body =
-    match lambda_params pform with
-    | Ok (params, arity, rest) ->
-      let zero_arg =
-        arity == 0
-          && match rest with
-          | RNone -> true
-          | RSome _ -> false
-      let is_mut = body_needs_cell body || (zero_arg && body_has_def body)
-      let all_ps = all_param_names params rest
-      let inner_cenv = if is_mut then CDyn else CFrame all_ps ctx.cenv
-      let (code, s1) = compile_expr { ...ctx; cenv = inner_cenv } sid body
-      let tmpl = {
-        params = params
-        slots = all_ps
-        free = PNil
-        arity = arity
-        rest = rest
-        body = body
-        code = code
-        env = None
-        mutable = is_mut
-      }
-      Some (tmpl, s1)
-    | Err _ -> None
-
-  compile_if : CCtx -> Int -> (Value, Value, Value) -> (Expr, Int)
-  let compile_if ctx sid (cond, t_raw, e_raw) =
-    let (c, s1) = compile_expr ctx sid cond
-    let (t, s2) = compile_expr ctx s1 t_raw
-    let (e, s3) = compile_expr ctx s2 e_raw
-    let node =
-      match c with
-      | XBinPred PLt (XLocal i) (XLit (VInt k)) -> XIfLtLI i k t e
-      | XBinPred PEq (XLocal i) (XLit (VInt k)) -> XIfEqLI i k t e
-      | XBinPred PEq (XLocal i) (XLit VNil) -> XIfEqLNil i t e
-      | XBinPred pred (XLocal i) (XLocal j) -> XIfCmpLL pred i j t e
-      | _ -> XIf c t e
-    (node, s3)
-
-  compile_binop : CCtx -> Int -> Op -> (Value, Value) -> (Expr, Int)
-  let compile_binop ctx sid op (a_raw, b_raw) =
-    let (a, s1) = compile_expr ctx sid a_raw
-    let (b, s2) = compile_expr ctx s1 b_raw
-    let node =
-      match (op, a, b) with
-      | (OSub, XLocal i, XLit (VInt k)) -> XSubLI i k
-      | (OAdd, XLocal i, XLit (VInt k)) -> XAddLI i k
-      | (OAdd, XLit (VInt k), XLocal i) -> XAddLI i k
-      | _ -> XBinOp op a b
-    (node, s2)
-
-  compile_special : CCtx -> Int -> Special -> (Value, Value) -> (Expr, Int)
-  let compile_special ctx sid form (args, raw) =
-    match (form, args) with
-    | (SQuote, VCons v VNil) -> (XLit v, sid)
-    | (SIf, VCons c (VCons t VNil)) -> compile_if ctx sid (c, t, VNil)
-    | (SIf, VCons c (VCons t (VCons e VNil))) -> compile_if ctx sid (c, t, e)
-    | (SDo, _) -> compile_do ctx sid args
-    | (SCar, VCons a VNil) ->
-      let (ea, s1) = compile_expr ctx sid a
-      (XCar ea, s1)
-    | (SCdr, VCons a VNil) ->
-      let (ea, s1) = compile_expr ctx sid a
-      (XCdr ea, s1)
-    | (SCons, VCons a (VCons b VNil)) ->
-      let (ea, s1) = compile_expr ctx sid a
-      let (eb, s2) = compile_expr ctx s1 b
-      (XCons ea eb, s2)
-    | (STypeOf, VCons a VNil) ->
-      let (ea, s1) = compile_expr ctx sid a
-      (XTypeOf ea, s1)
-    | (SLambda, VCons pf (VCons body VNil)) ->
-      match compile_lambda_tmpl ctx sid pf body with
-      | Some (tmpl, s1) -> (XLambda tmpl, s1)
-      | None -> (XRaw raw, sid)
-    | _ -> (XRaw raw, sid)
-
-  compile_call_global : CCtx -> Int -> String -> Value -> (Expr, Int)
-  let compile_call_global ctx sid g args =
-    let site = { id = sid; cenv = ctx.cenv; raw_args = args }
-    let s0 = sid + 1
-    match args with
-    | VCons a1 VNil ->
-      let (e1, s1) = compile_expr ctx s0 a1
-      (XCallG1 g e1 site, s1)
-    | VCons a1 (VCons a2 VNil) ->
-      if is_lambda_alias ctx.root g then
-        match compile_lambda_tmpl ctx s0 a1 a2 with
-        | Some (tmpl, s1) -> (XAliasLambda g tmpl site, s1)
-        | None -> compile_call_g2_args ctx s0 g (a1, a2, site)
-      else
-        compile_call_g2_args ctx s0 g (a1, a2, site)
-    | VCons a1 (VCons a2 (VCons a3 VNil)) ->
-      let (e1, s1) = compile_expr ctx s0 a1
-      let (e2, s2) = compile_expr ctx s1 a2
-      let (e3, s3) = compile_expr ctx s2 a3
-      (XCallG3 g e1 e2 e3 site, s3)
+      let (e1, s1) = compile ctx sid val_f
+      steps = DSSet name e1 steps
+      sid = s1
+      cur = rest
     | _ ->
-      let (es, s1) = compile_list_args ctx s0 args
-      (XCallGN g es site, s1)
+      tail = XRaw (VCons (VSpecial SDo) cur)
+      break
+  }
+  (wrap_do_steps steps tail, sid)
 
-  compile_call_g2_args : CCtx -> Int -> String -> (Value, Value, CallSite) -> (Expr, Int)
-  let compile_call_g2_args ctx sid g (a1, a2, site) =
-    let (e1, s1) = compile_expr ctx sid a1
-    let (e2, s2) = compile_expr ctx s1 a2
-    (XCallG2 g e1 e2 site, s2)
+compile_lambda_tmpl : CompileFn -> (CCtx, Int) -> Value -> Value -> Option (Fn, Int)
+let compile_lambda_tmpl compile (ctx, sid) pform body =
+  match lambda_params pform with
+  | Ok (params, arity, rest) ->
+    let zero_arg =
+      arity == 0
+        && match rest with
+        | RNone -> true
+        | RSome _ -> false
+    let is_mut = body_needs_cell body || (zero_arg && body_has_def body)
+    let all_ps = all_param_names params rest
+    let inner_cenv = if is_mut then CDyn else CFrame all_ps ctx.cenv
+    let (code, s1) = compile { ...ctx; cenv = inner_cenv } sid body
+    let tmpl = {
+      params = params
+      slots = all_ps
+      free = PNil
+      arity = arity
+      rest = rest
+      body = body
+      code = code
+      env = None
+      mutable = is_mut
+    }
+    Some (tmpl, s1)
+  | Err _ -> None
 
-  compile_call_dyn_sym : CCtx -> Int -> String -> Value -> (Expr, Int)
-  let compile_call_dyn_sym ctx sid name args =
-    match args with
-    | VCons a1 VNil ->
-      let (e1, s1) = compile_expr ctx sid a1
-      (XCallD1 name e1 args, s1)
-    | VCons a1 (VCons a2 VNil) ->
-      let (e1, s1) = compile_expr ctx sid a1
-      let (e2, s2) = compile_expr ctx s1 a2
-      (XCallD2 name e1 e2 args, s2)
-    | VCons a1 (VCons a2 (VCons a3 VNil)) ->
-      let (e1, s1) = compile_expr ctx sid a1
-      let (e2, s2) = compile_expr ctx s1 a2
-      let (e3, s3) = compile_expr ctx s2 a3
-      (XCallD3 name e1 e2 e3 args, s3)
-    | _ ->
-      let (es, s1) = compile_list_args ctx sid args
-      (XCallDN name es args, s1)
+compile_if : CompileFn -> CCtx -> Int -> (Value, Value, Value) -> (Expr, Int)
+let compile_if compile ctx sid (cond, t_raw, e_raw) =
+  let (c, s1) = compile ctx sid cond
+  let (t, s2) = compile ctx s1 t_raw
+  let (e, s3) = compile ctx s2 e_raw
+  let node =
+    match c with
+    | XBinPred PLt (XLocal i) (XLit (VInt k)) -> XIfLtLI i k t e
+    | XBinPred PEq (XLocal i) (XLit (VInt k)) -> XIfEqLI i k t e
+    | XBinPred PEq (XLocal i) (XLit VNil) -> XIfEqLNil i t e
+    | XBinPred pred (XLocal i) (XLocal j) -> XIfCmpLL pred i j t e
+    | _ -> XIf c t e
+  (node, s3)
 
-  compile_call_expr : CCtx -> Int -> Expr -> Value -> (Expr, Int)
-  let compile_call_expr ctx sid head_expr args =
-    match args with
-    | VNil -> (XCall0 head_expr, sid)
-    | VCons a1 VNil ->
-      let (e1, s1) = compile_expr ctx sid a1
-      (XCall1 head_expr e1, s1)
-    | VCons a1 (VCons a2 VNil) ->
-      let (e1, s1) = compile_expr ctx sid a1
-      let (e2, s2) = compile_expr ctx s1 a2
-      (XCall2 head_expr e1 e2, s2)
-    | VCons a1 (VCons a2 (VCons a3 VNil)) ->
-      let (e1, s1) = compile_expr ctx sid a1
-      let (e2, s2) = compile_expr ctx s1 a2
-      let (e3, s3) = compile_expr ctx s2 a3
-      (XCall3 head_expr e1 e2 e3, s3)
-    | _ ->
-      let (es, s1) = compile_list_args ctx sid args
-      (XCallN head_expr es, s1)
+compile_binop : CompileFn -> (CCtx, Int) -> Op -> (Value, Value) -> (Expr, Int)
+let compile_binop compile (ctx, sid) op (a_raw, b_raw) =
+  let (a, s1) = compile ctx sid a_raw
+  let (b, s2) = compile ctx s1 b_raw
+  let node =
+    match (op, a, b) with
+    | (OSub, XLocal i, XLit (VInt k)) -> XSubLI i k
+    | (OAdd, XLocal i, XLit (VInt k)) -> XAddLI i k
+    | (OAdd, XLit (VInt k), XLocal i) -> XAddLI i k
+    | _ -> XBinOp op a b
+  (node, s2)
 
-  compile_call_sym : CCtx -> Int -> String -> Value -> (Expr, Int)
-  let compile_call_sym ctx sid name args =
-    match resolve_var ctx.cenv name with
-    | XGlobal g -> compile_call_global ctx sid g args
-    | XDyn d -> compile_call_dyn_sym ctx sid d args
-    | head_expr -> compile_call_expr ctx sid head_expr args
+compile_special : CompileFn -> (CCtx, Int) -> Special -> (Value, Value) -> (Expr, Int)
+let compile_special compile (ctx, sid) form (args, raw) =
+  match (form, args) with
+  | (SQuote, VCons v VNil) -> (XLit v, sid)
+  | (SIf, VCons c (VCons t VNil)) -> compile_if compile ctx sid (c, t, VNil)
+  | (SIf, VCons c (VCons t (VCons e VNil))) -> compile_if compile ctx sid (c, t, e)
+  | (SDo, _) -> compile_do compile ctx sid args
+  | (SCar, VCons a VNil) ->
+    let (ea, s1) = compile ctx sid a
+    (XCar ea, s1)
+  | (SCdr, VCons a VNil) ->
+    let (ea, s1) = compile ctx sid a
+    (XCdr ea, s1)
+  | (SCons, VCons a (VCons b VNil)) ->
+    let (ea, s1) = compile ctx sid a
+    let (eb, s2) = compile ctx s1 b
+    (XCons ea eb, s2)
+  | (STypeOf, VCons a VNil) ->
+    let (ea, s1) = compile ctx sid a
+    (XTypeOf ea, s1)
+  | (SLambda, VCons pf (VCons body VNil)) ->
+    match compile_lambda_tmpl compile (ctx, sid) pf body with
+    | Some (tmpl, s1) -> (XLambda tmpl, s1)
+    | None -> (XRaw raw, sid)
+  | _ -> (XRaw raw, sid)
 
-  compile_expr : CCtx -> Int -> Value -> (Expr, Int)
-  let compile_expr ctx sid expr =
-    match expr with
-    | VSymbol name -> (resolve_var ctx.cenv name, sid)
-    | VCons (VSpecial form) args -> compile_special ctx sid form (args, expr)
-    | VCons (VOp op) (VCons a (VCons b VNil)) -> compile_binop ctx sid op (a, b)
-    | VCons (VPred pred) (VCons a (VCons b VNil)) ->
-      let (ea, s1) = compile_expr ctx sid a
-      let (eb, s2) = compile_expr ctx s1 b
-      (XBinPred pred ea eb, s2)
-    | VCons (VSymbol name) args -> compile_call_sym ctx sid name args
-    | VCons head args ->
-      let (eh, s1) = compile_expr ctx sid head
-      compile_call_expr ctx s1 eh args
-    | other -> (XLit other, sid)
-}
+compile_call_g2_args : CompileFn -> (CCtx, Int) -> String -> (Value, Value, CallSite) -> (Expr, Int)
+let compile_call_g2_args compile (ctx, sid) g (a1, a2, site) =
+  let (e1, s1) = compile ctx sid a1
+  let (e2, s2) = compile ctx s1 a2
+  (XCallG2 g e1 e2 site, s2)
+
+compile_call_global : CompileFn -> (CCtx, Int) -> String -> Value -> (Expr, Int)
+let compile_call_global compile (ctx, sid) g args =
+  let site = { id = sid; cenv = ctx.cenv; raw_args = args }
+  let s0 = sid + 1
+  match args with
+  | VCons a1 VNil ->
+    let (e1, s1) = compile ctx s0 a1
+    (XCallG1 g e1 site, s1)
+  | VCons a1 (VCons a2 VNil) ->
+    if is_lambda_alias ctx.root g then
+      match compile_lambda_tmpl compile (ctx, s0) a1 a2 with
+      | Some (tmpl, s1) -> (XAliasLambda g tmpl site, s1)
+      | None -> compile_call_g2_args compile (ctx, s0) g (a1, a2, site)
+    else
+      compile_call_g2_args compile (ctx, s0) g (a1, a2, site)
+  | VCons a1 (VCons a2 (VCons a3 VNil)) ->
+    let (e1, s1) = compile ctx s0 a1
+    let (e2, s2) = compile ctx s1 a2
+    let (e3, s3) = compile ctx s2 a3
+    (XCallG3 g e1 e2 e3 site, s3)
+  | _ ->
+    let (es, s1) = compile_list_args compile ctx s0 args
+    (XCallGN g es site, s1)
+
+compile_call_dyn_sym : CompileFn -> (CCtx, Int) -> String -> Value -> (Expr, Int)
+let compile_call_dyn_sym compile (ctx, sid) name args =
+  match args with
+  | VCons a1 VNil ->
+    let (e1, s1) = compile ctx sid a1
+    (XCallD1 name e1 args, s1)
+  | VCons a1 (VCons a2 VNil) ->
+    let (e1, s1) = compile ctx sid a1
+    let (e2, s2) = compile ctx s1 a2
+    (XCallD2 name e1 e2 args, s2)
+  | VCons a1 (VCons a2 (VCons a3 VNil)) ->
+    let (e1, s1) = compile ctx sid a1
+    let (e2, s2) = compile ctx s1 a2
+    let (e3, s3) = compile ctx s2 a3
+    (XCallD3 name e1 e2 e3 args, s3)
+  | _ ->
+    let (es, s1) = compile_list_args compile ctx sid args
+    (XCallDN name es args, s1)
+
+compile_call_expr : CompileFn -> (CCtx, Int) -> Expr -> Value -> (Expr, Int)
+let compile_call_expr compile (ctx, sid) head_expr args =
+  match args with
+  | VNil -> (XCall0 head_expr, sid)
+  | VCons a1 VNil ->
+    let (e1, s1) = compile ctx sid a1
+    (XCall1 head_expr e1, s1)
+  | VCons a1 (VCons a2 VNil) ->
+    let (e1, s1) = compile ctx sid a1
+    let (e2, s2) = compile ctx s1 a2
+    (XCall2 head_expr e1 e2, s2)
+  | VCons a1 (VCons a2 (VCons a3 VNil)) ->
+    let (e1, s1) = compile ctx sid a1
+    let (e2, s2) = compile ctx s1 a2
+    let (e3, s3) = compile ctx s2 a3
+    (XCall3 head_expr e1 e2 e3, s3)
+  | _ ->
+    let (es, s1) = compile_list_args compile ctx sid args
+    (XCallN head_expr es, s1)
+
+compile_call_sym : CompileFn -> (CCtx, Int) -> String -> Value -> (Expr, Int)
+let compile_call_sym compile (ctx, sid) name args =
+  match resolve_var ctx.cenv name with
+  | XGlobal g -> compile_call_global compile (ctx, sid) g args
+  | XDyn d -> compile_call_dyn_sym compile (ctx, sid) d args
+  | head_expr -> compile_call_expr compile (ctx, sid) head_expr args
+
+compile_expr : CCtx -> Int -> Value -> (Expr, Int)
+let rec compile_expr ctx sid expr =
+  match expr with
+  | VSymbol name -> (resolve_var ctx.cenv name, sid)
+  | VCons (VSpecial form) args -> compile_special compile_expr (ctx, sid) form (args, expr)
+  | VCons (VOp op) (VCons a (VCons b VNil)) -> compile_binop compile_expr (ctx, sid) op (a, b)
+  | VCons (VPred pred) (VCons a (VCons b VNil)) ->
+    let (ea, s1) = compile_expr ctx sid a
+    let (eb, s2) = compile_expr ctx s1 b
+    (XBinPred pred ea eb, s2)
+  | VCons (VSymbol name) args -> compile_call_sym compile_expr (ctx, sid) name args
+  | VCons head args ->
+    let (eh, s1) = compile_expr ctx sid head
+    compile_call_expr compile_expr (ctx, s1) eh args
+  | other -> (XLit other, sid)
 
 /// Compiles a macro's expanded AST in the lexical context of its call site.
 compile_macro_expansion : FrameMap -> CEnv -> Int -> Value -> (Expr, Int)

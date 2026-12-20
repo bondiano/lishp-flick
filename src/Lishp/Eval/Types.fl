@@ -132,21 +132,46 @@ let unwind_cont cont store =
   }
   st
 
+with_cont_next : Cont -> Cont -> Cont
+let with_cont_next frame next =
+  match frame with
+  | KRestoreEnv e _ -> KRestoreEnv e next
+  | KIf e a b _ -> KIf e a b next
+  | KDo e r _ -> KDo e r next
+  | KLet e ps b _ -> KLet e ps b next
+  | KDef e nm _ -> KDef e nm next
+  | KSet e nm _ -> KSet e nm next
+  | KSetDo e nm b _ -> KSetDo e nm b next
+  | KUnary u e _ -> KUnary u e next
+  | KBin b e _ -> KBin b e next
+  | KCall c e _ -> KCall c e next
+  | KMacroBody e u _ -> KMacroBody e u next
+  | KDone -> next
+
 append_cont : Cont -> Cont -> Cont
-let rec append_cont inner outer =
+let append_cont inner outer =
   match inner with
   | KDone -> outer
-  | KRestoreEnv e n -> KRestoreEnv e (append_cont n outer)
-  | KIf e a b n -> KIf e a b (append_cont n outer)
-  | KDo e r n -> KDo e r (append_cont n outer)
-  | KLet e ps b n -> KLet e ps b (append_cont n outer)
-  | KDef e nm n -> KDef e nm (append_cont n outer)
-  | KSet e nm n -> KSet e nm (append_cont n outer)
-  | KSetDo e nm b n -> KSetDo e nm b (append_cont n outer)
-  | KUnary u e n -> KUnary u e (append_cont n outer)
-  | KBin b e n -> KBin b e (append_cont n outer)
-  | KCall c e n -> KCall c e (append_cont n outer)
-  | KMacroBody e u n -> KMacroBody e u (append_cont n outer)
+  | _ ->
+    let mut cur = inner
+    let mut rev = KDone
+    loop {
+      match cur with
+      | KDone -> break
+      | other ->
+        rev = with_cont_next other rev
+        cur = cont_next other
+    }
+    let mut r = rev
+    let mut acc = outer
+    loop {
+      match r with
+      | KDone -> break
+      | other ->
+        acc = with_cont_next other acc
+        r = cont_next other
+    }
+    acc
 
 ret_env : EnvRef -> EnvRef -> Bool -> EnvRef
 let ret_env init_env env in_callee = if in_callee then init_env else env
@@ -231,30 +256,35 @@ let finish_pred store env pred (av, bv) =
     | Err (EvalError msg) -> PErr msg store
 
 finish_car : Store -> EnvRef -> Value -> PureRes
-let finish_car store env = fun
+let finish_car store env val =
+  match val with
   | VNil -> PErr "cannot get car of nil" store
   | VCons h _ -> POk h env store
   | other -> POk other env store
 
 finish_cdr : Store -> EnvRef -> Value -> PureRes
-let finish_cdr store env = fun
+let finish_cdr store env val =
+  match val with
   | VNil -> PErr "cannot get cdr of nil" store
   | VCons _ t -> POk t env store
   | _ -> POk VNil env store
 
 finish_cons : Store -> EnvRef -> Value -> Value -> PureRes
-let finish_cons store env head = fun
+let finish_cons store env head tail =
+  match tail with
   | VNil -> POk (VCons head VNil) env store
   | VCons h t -> POk (VCons head (VCons h t)) env store
   | other -> PErr "expected list, got: \{show_value other}" store
 
 finish_symbol : Store -> EnvRef -> Value -> PureRes
-let finish_symbol store env = fun
+let finish_symbol store env val =
+  match val with
   | VString text -> POk (VSymbol text) env store
   | _ -> PErr "symbol expects a string" store
 
 finish_load_path : Store -> EnvRef -> Value -> PureRes
-let finish_load_path store env = fun
+let finish_load_path store env val =
+  match val with
   | VString p -> PSuspend (IOLoad p) store (KUnary ULoadForms env KDone)
   | other -> PErr "load expects a string path, got: \{show_value other}" store
 
@@ -299,7 +329,8 @@ let eval_cmp_ll store env pred (i, j) =
   finish_pred store env pred (local_slot i env, local_slot j env)
 
 eval_raw_atom : Store -> EnvRef -> Value -> Option PureRes
-let eval_raw_atom store env = fun
+let eval_raw_atom store env val =
+  match val with
   | VCons _ _ -> None
   | VSymbol name ->
     match env_lookup_pure store env name with

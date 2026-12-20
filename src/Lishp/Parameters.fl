@@ -17,91 +17,142 @@ import Lishp.Value exposing (
   show_value,
 )
 
-parse_params_cons : Value -> Int -> Result EvalError (ParamList, Int, RestParam)
-let rec parse_params_cons forms count =
-  match forms with
-  | VNil -> Ok (PNil, count, RNone)
-  | VCons (VSymbol ".") (VCons (VSymbol name) VNil) -> Ok (PNil, count, RSome name)
-  | VCons (VSymbol ".") _ -> Err (EvalError "a `.` must be followed by one symbol")
-  | VCons (VSymbol name) rest ->
-    let (params, arity, variadic) = (parse_params_cons rest (count + 1))?
-    Ok (PCons name params, arity, variadic)
-  | VCons value _ -> Err (EvalError "a parameter must be a symbol, got: \{show_value value}")
-  | other -> Err (EvalError "expected a list of arguments, got: \{show_value other}")
+reverse_params : ParamList -> ParamList -> ParamList
+let reverse_params items tail =
+  let mut cur = items
+  let mut acc = tail
+  loop {
+    match cur with
+    | PNil -> break
+    | PCons name more ->
+      acc = PCons name acc
+      cur = more
+  }
+  acc
+
+parse_params_cons : Value -> Result EvalError (ParamList, Int, RestParam)
+let parse_params_cons forms =
+  let mut cur = forms
+  let mut count = 0
+  let mut rev = PNil
+  let mut out = Ok (PNil, 0, RNone)
+  loop {
+    match cur with
+    | VNil ->
+      out = Ok (reverse_params rev PNil, count, RNone)
+      break
+    | VCons (VSymbol ".") (VCons (VSymbol name) VNil) ->
+      out = Ok (reverse_params rev PNil, count, RSome name)
+      break
+    | VCons (VSymbol ".") _ ->
+      out = Err (EvalError "a `.` must be followed by one symbol")
+      break
+    | VCons (VSymbol name) rest ->
+      rev = PCons name rev
+      count = count + 1
+      cur = rest
+    | VCons value _ ->
+      out = Err (EvalError "a parameter must be a symbol, got: \{show_value value}")
+      break
+    | other ->
+      out = Err (EvalError "expected a list of arguments, got: \{show_value other}")
+      break
+  }
+  out
 
 lambda_params : Value -> Result EvalError (ParamList, Int, RestParam)
 let lambda_params = fun
   | VNil -> Ok (PNil, 0, RNone)
-  | VCons h t -> parse_params_cons (VCons h t) 0
+  | VCons h t -> parse_params_cons (VCons h t)
   | other -> Err (EvalError "expected a list of arguments, got: \{show_value other}")
 
 /// Appends the variadic rest parameter name (if any) to the fixed parameter list
 /// so variadic functions use positional slot indexing too.
 all_param_names : ParamList -> RestParam -> ParamList
-let rec all_param_names params rest =
-  match params with
-  | PNil ->
+let all_param_names params rest =
+  let tail =
     match rest with
     | RSome name -> PCons name PNil
     | RNone -> PNil
-  | PCons name more -> PCons name (all_param_names more rest)
+  reverse_params (reverse_params params PNil) tail
+
+type alias BodyFlags = { has_def : Bool; has_lambda : Bool; has_mut : Bool; has_io : Bool }
+
+/// Single-pass iterative AST scan using an O(1) `VCons` worklist (skipping quoted forms).
+scan_body : Value -> BodyFlags
+let scan_body expr =
+  let mut stack = VCons expr VNil
+  let mut has_def = false
+  let mut has_lambda = false
+  let mut has_mut = false
+  let mut has_io = false
+  loop {
+    match stack with
+    | VNil -> break
+    | VCons (VCons (VSpecial SQuote) _) rest -> stack = rest
+    | VCons (VCons (VSpecial sp) tail) rest ->
+      match sp with
+      | SDef -> has_def = true
+      | SLambda -> has_lambda = true
+      | SSet | SEval | SLoad | SDambda -> has_mut = true
+      | SRead | SPrint -> has_io = true
+      | _ -> ()
+      stack = VCons tail rest
+    | VCons (VCons h t) rest -> stack = VCons h (VCons t rest)
+    | VCons _ rest -> stack = rest
+    | _ -> break
+  }
+  { has_def = has_def; has_lambda = has_lambda; has_mut = has_mut; has_io = has_io }
 
 body_has_def : Value -> Bool
-let rec body_has_def expr =
-  match expr with
-  | VCons (VSpecial SQuote) _ -> false
-  | VCons (VSpecial SDef) _ -> true
-  | VCons h t -> body_has_def h || body_has_def t
-  | _ -> false
+let body_has_def expr = (scan_body expr).has_def
 
-body_has_lambda : Value -> Bool
-let rec body_has_lambda expr =
-  match expr with
-  | VCons (VSpecial SQuote) _ -> false
-  | VCons (VSpecial SLambda) _ -> true
-  | VCons h t -> body_has_lambda h || body_has_lambda t
-  | _ -> false
-
-body_has_mut_form : Value -> Bool
-let rec body_has_mut_form expr =
-  match expr with
-  | VCons (VSpecial SQuote) _ -> false
-  | VCons (VSpecial SSet) _ -> true
-  | VCons (VSpecial SEval) _ -> true
-  | VCons (VSpecial SLoad) _ -> true
-  | VCons (VSpecial SDambda) _ -> true
-  | VCons h t -> body_has_mut_form h || body_has_mut_form t
-  | _ -> false
-
-body_has_io : Value -> Bool
-let rec body_has_io expr =
-  match expr with
-  | VCons (VSpecial SQuote) _ -> false
-  | VCons (VSpecial SRead) _ -> true
-  | VCons (VSpecial SPrint) _ -> true
-  | VCons h t -> body_has_io h || body_has_io t
-  | _ -> false
+push_proper_args : Value -> Value -> Option Value
+let push_proper_args args stack =
+  let mut cur = args
+  let mut acc = stack
+  let mut ok = true
+  loop {
+    match cur with
+    | VNil -> break
+    | VCons h t ->
+      acc = VCons h acc
+      cur = t
+    | _ ->
+      ok = false
+      break
+  }
+  if ok then Some acc else None
 
 /// Whether `expr` contains only built-in primitive forms (no function/macro calls,
 /// no closures, no `def`/`eval`/`load`) so `set!` cannot capture or leak its frame.
-rec {
-  body_is_closed_set : Value -> Bool
-  let body_is_closed_set expr =
-    match expr with
-    | VCons (VSpecial SQuote) _ -> true
-    | VCons (VSpecial (SDo | SSet | SIf | SCar | SCdr | SCons | STypeOf)) args ->
-      body_list_closed_set args
-    | VCons (VOp _) args -> body_list_closed_set args
-    | VCons (VPred _) args -> body_list_closed_set args
-    | VCons _ _ -> false
-    | _ -> true
-
-  body_list_closed_set : Value -> Bool
-  let body_list_closed_set = fun
-    | VNil -> true
-    | VCons h t -> body_is_closed_set h && body_list_closed_set t
-    | _ -> false
-}
+body_is_closed_set : Value -> Bool
+let body_is_closed_set expr =
+  let mut stack = VCons expr VNil
+  let mut ok = true
+  loop {
+    match stack with
+    | VNil -> break
+    | VCons (VCons (VSpecial SQuote) _) rest -> stack = rest
+    | VCons (VCons (VSpecial (SDo | SSet | SIf | SCar | SCdr | SCons | STypeOf)) args) rest ->
+      match push_proper_args args rest with
+      | Some next -> stack = next
+      | None ->
+        ok = false
+        break
+    | VCons (VCons (VOp _) args) rest | VCons (VCons (VPred _) args) rest ->
+      match push_proper_args args rest with
+      | Some next -> stack = next
+      | None ->
+        ok = false
+        break
+    | VCons (VCons _ _) _ ->
+      ok = false
+      break
+    | VCons _ rest -> stack = rest
+    | _ -> break
+  }
+  ok
 
 /// Whether calls to a function require a mutable `Store` cell frame.
 /// Pure higher-order lambdas without `set!`/`eval`/`load`/`dambda` (or `def`+`lambda`),
@@ -109,14 +160,18 @@ rec {
 /// use fast immutable positional frames instead.
 body_needs_cell : Value -> Bool
 let body_needs_cell body =
-  if body_has_mut_form body then
-    not (body_is_closed_set body)
-  else
-    body_has_def body && body_has_lambda body
+  let flags = scan_body body
+  if flags.has_mut then not (body_is_closed_set body) else flags.has_def && flags.has_lambda
 
 /// Whether a macro body may mutate environments, allocate closures, or do I/O.
 /// Pure AST-rewriting macros (`cond`, `and`, `or`, `when`, `+=`, `-=`) can run
 /// in lightweight positional frames and cache their compiled expansions.
 macro_is_mutable : Value -> Bool
 let macro_is_mutable body =
-  body_needs_cell body || body_has_def body || body_has_lambda body || body_has_io body
+  let flags = scan_body body
+  if flags.has_def || flags.has_lambda || flags.has_io then
+    true
+  else if flags.has_mut then
+    not (body_is_closed_set body)
+  else
+    false

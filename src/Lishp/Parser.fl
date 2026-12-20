@@ -202,49 +202,49 @@ let classify word =
       | Some value -> Ok value
       | None -> Ok (VSymbol word)
 
-rec {
-  parse_list : String -> Int -> Int -> Result ParseError (Value, Int)
-  let parse_list src len start =
-    let mut p = skip_trivia src len start
-    let mut acc = VNil
-    let mut res = Err Incomplete
-    loop {
-      if p >= len then break
-      if code_at src p == 41 then
-        res = Ok (reverse_cons acc, p + 1)
-        break
-      match parse_expr_at src len p with
-      | Err err ->
-        res = Err err
-        break
-      | Ok (val, next_p) ->
-        acc = VCons val acc
-        p = skip_trivia src len next_p
-    }
-    res
+type alias ParseItemFn = String -> Int -> Int -> Result ParseError (Value, Int)
 
-  parse_expr_at : String -> Int -> Int -> Result ParseError (Value, Int)
-  let parse_expr_at src len pos =
-    let p = skip_trivia src len pos
-    if p >= len then
-      Err Incomplete
+parse_list : ParseItemFn -> (String, Int) -> Int -> Result ParseError (Value, Int)
+let parse_list parse_item (src, len) start =
+  let mut p = skip_trivia src len start
+  let mut acc = VNil
+  let mut res = Err Incomplete
+  loop {
+    if p >= len then break
+    if code_at src p == 41 then
+      res = Ok (reverse_cons acc, p + 1)
+      break
+    match parse_item src len p with
+    | Err err ->
+      res = Err err
+      break
+    | Ok (val, next_p) ->
+      acc = VCons val acc
+      p = skip_trivia src len next_p
+  }
+  res
+
+parse_expr_at : String -> Int -> Int -> Result ParseError (Value, Int)
+let rec parse_expr_at src len pos =
+  let p = skip_trivia src len pos
+  if p >= len then
+    Err Incomplete
+  else
+    let c = code_at src p
+    if c == 41 then
+      Err (Invalid "unexpected )")
+    else if c == 40 then
+      parse_list parse_expr_at (src, len) (p + 1)
+    else if c == 39 then
+      let (val, next_p) = (parse_expr_at src len (p + 1))?
+      Ok (VCons (VSpecial SQuote) (VCons val VNil), next_p)
+    else if c == 34 then
+      let (text, next_p) = (read_string src len (p + 1))?
+      Ok (VString text, next_p)
     else
-      let c = code_at src p
-      if c == 41 then
-        Err (Invalid "unexpected )")
-      else if c == 40 then
-        parse_list src len (p + 1)
-      else if c == 39 then
-        let (val, next_p) = (parse_expr_at src len (p + 1))?
-        Ok (VCons (VSpecial SQuote) (VCons val VNil), next_p)
-      else if c == 34 then
-        let (text, next_p) = (read_string src len (p + 1))?
-        Ok (VString text, next_p)
-      else
-        let end_p = scan_word_end src len p
-        let val = (classify (String.slice p end_p src))?
-        Ok (val, end_p)
-}
+      let end_p = scan_word_end src len p
+      let val = (classify (String.slice p end_p src))?
+      Ok (val, end_p)
 
 cons_to_list : Value -> List Value
 let cons_to_list items =
