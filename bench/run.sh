@@ -49,7 +49,7 @@ entry = "Bench.Main"
 source-dir = "src"
 
 [dependencies]
-std = "0.3.0"
+std = "0.4.0"
 
 [build]
 out-dir = "dist"
