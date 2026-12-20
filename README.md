@@ -80,6 +80,18 @@ flick test --project . --target vm      # 23 tests on the Flick VM
 ./verify.sh --vm                        # examples on the VM image, byte for byte
 ```
 
+## Simplified readable implementation
+
+A standalone, readable tree-walking version of the same interpreter (5 core
+modules, no compiler, super-instructions, macro cache or manual continuations)
+lives in [`simple/`](simple/README.md):
+
+```sh
+flick build --project simple --target go
+flick test --project simple --target go
+BIN=./simple/dist/flick-main ./verify.sh
+```
+
 ## Benchmarks
 
 Cross-target benchmarks across Go, JS (`rt` and `effect`), and Flick VM live in

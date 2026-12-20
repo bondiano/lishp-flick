@@ -1,0 +1,21 @@
+schema-version = 1
+
+[project]
+kind = "app"
+entry = "App.Main"
+source-dir = "src"
+test-dir = "test"
+
+[dependencies]
+std = "0.4.0"
+cli = "0.4.0"
+
+[build]
+out-dir = "dist"
+target = "go"
+
+[lint]
+allow = ["FLICK-T055"]
+
+[tools]
+"flick/go" = ["go"]
